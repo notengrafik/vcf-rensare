@@ -43,6 +43,7 @@ Allt körs fortfarande 100 % lokalt i besökarens webbläsare – sidan servar b
 - Parser för vCard 2.1, 3.0 och 4.0 (vikta rader, quoted-printable, grupperade fält som `item1.TEL`, base64-fält som foton)
 - Dubblettsökning med normalisering: `+46 70 123 45 67` = `0701234567` = `00461701234567`, e-post utan skiftläge, namn utan diakriter (`Åsa` = `Asa`)
 - Sammanslagning utan dataförlust – unika telefoner, e-poster, adresser m.m. från alla kort i gruppen behålls
+- Källfilens namn visas för varje kontakt. Sammanslagna kontakter visar alla bidragande filnamn. Informationen stannar i webbläsaren och exporteras inte.
 - Redigering av namn, telefoner, e-post, organisation, titel och anteckningar
 - Papperskorg – inget raderas permanent direkt; efter en sammanslagning ligger originalkorten kvar där
 - Export till renad VCF (standardenlig: CRLF, radvikning vid 75 tecken, korrekt escaping) eller CSV

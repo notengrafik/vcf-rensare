@@ -54,6 +54,7 @@ table { width: 100%; border-collapse: collapse; font-size: .9rem; }
 th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { background: var(--chip); font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
 tr:hover td { background: var(--group); }
+.source-files { overflow-wrap: anywhere; }
 td .sub { color: var(--muted); font-size: .8rem; }
 .row-actions { white-space: nowrap; text-align: right; }
 .empty { padding: 40px 20px; text-align: center; color: var(--muted); }
@@ -174,6 +175,8 @@ const I18N = {
     card_org: 'Organisation',
     card_note: 'Anteckning',
     card_other: 'Övrigt',
+    source_files: 'Källfiler',
+    source_unknown: 'Okänd',
     keep_primary: 'Behåll som primär',
     merge_selected: 'Slå ihop markerade ({0})',
     dismiss_group: 'Avfärda – inte dubbletter',
@@ -261,6 +264,8 @@ const I18N = {
     card_org: 'Organization',
     card_note: 'Note',
     card_other: 'Other',
+    source_files: 'Source files',
+    source_unknown: 'Unknown',
     keep_primary: 'Keep as primary',
     merge_selected: 'Merge selected ({0})',
     dismiss_group: 'Dismiss – not duplicates',
@@ -429,7 +434,7 @@ function parseProperty(line) {
 
 let contactSeq = 0;
 
-function parseVCF(text) {
+function parseVCF(text, sourceFile) {
   const raw = text.split(/\r\n|\r|\n/);
   const lines = [];
   for (let i = 0; i < raw.length; i++) {
@@ -456,7 +461,10 @@ function parseVCF(text) {
     if (upper.indexOf('END:VCARD') === 0) { if (cur && cur.length) cards.push(cur); cur = null; continue; }
     if (cur) cur.push(parseProperty(line));
   }
-  return cards.map(props => ({ id: 'c' + (++contactSeq), props, trashed: false }));
+  return cards.map(props => ({
+    id: 'c' + (++contactSeq), props, trashed: false,
+    sourceFiles: sourceFile ? [sourceFile] : []
+  }));
 }
 
 function unescapeText(v) {
@@ -624,6 +632,10 @@ function propSig(p) {
 
 const MERGE_SKIP = ['VERSION', 'REV', 'PRODID', 'UID'];
 
+function collectSourceFiles(list) {
+  return Array.from(new Set(list.flatMap(c => c.sourceFiles || [])));
+}
+
 function mergeContacts(list) {
   const base = list[0];
   const props = base.props.map(cloneProp);
@@ -663,7 +675,7 @@ function mergeContacts(list) {
       if (fnIdx >= 0) props.splice(fnIdx + 1, 0, nn); else props.unshift(nn);
     }
   }
-  return { id: base.id, props, trashed: false };
+  return { id: base.id, props, trashed: false, sourceFiles: collectSourceFiles(list) };
 }
 
 const PROP_ORDER = ['FN', 'N', 'NICKNAME', 'ORG', 'TITLE', 'ROLE', 'TEL', 'EMAIL', 'ADR', 'URL', 'BDAY', 'ANNIVERSARY', 'NOTE', 'PHOTO', 'LOGO'];
@@ -819,6 +831,10 @@ function download(filename, content, mime) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
+function sourceFilesText(c) {
+  return (c.sourceFiles || []).join(", ") || t('source_unknown');
+}
+
 function contactSummary(c) {
   const bits = [];
   contactPhones(c).forEach(p => bits.push(p));
@@ -874,7 +890,8 @@ function renderContacts() {
       '<td><input type="checkbox" class="sel-check" data-cid="' + esc(c.id) + '"' + (state.selected.has(c.id) ? ' checked' : '') + '></td>' +
       '<td><strong>' + esc(name) + '</strong>' +
       (contactNote(c) ? '<div class="sub">' + esc(contactNote(c).slice(0, 90)) + (contactNote(c).length > 90 ? '…' : '') + '</div>' : '') +
-      '<div class="sub">' + esc(t('sub_fields', contactVersion(c), c.props.length)) + '</div></td>' +
+      '<div class="sub">' + esc(t('sub_fields', contactVersion(c), c.props.length)) + '</div>' +
+      '<div class="sub source-files">' + esc(t('source_files') + ': ' + sourceFilesText(c)) + '</div></td>' +
       '<td>' + (phones.map(esc).join('<br>') || '<span class="sub">–</span>') + '</td>' +
       '<td>' + (emails.map(esc).join('<br>') || '<span class="sub">–</span>') + '</td>' +
       '<td>' + (contactOrg(c) ? esc(contactOrg(c)) : '<span class="sub">–</span>') + '</td>' +
@@ -928,6 +945,7 @@ function renderDupes() {
         (contactEmails(c).length ? '<dt>' + esc(t('card_email')) + '</dt><dd>' + contactEmails(c).map(esc).join('<br>') + '</dd>' : '') +
         (contactOrg(c) ? '<dt>' + esc(t('card_org')) + '</dt><dd>' + esc(contactOrg(c)) + '</dd>' : '') +
         (contactNote(c) ? '<dt>' + esc(t('card_note')) + '</dt><dd>' + esc(contactNote(c).slice(0, 140)) + '</dd>' : '') +
+        '<dt>' + esc(t('source_files')) + '</dt><dd class="source-files">' + esc(sourceFilesText(c)) + '</dd>' +
         '<dt>' + esc(t('card_other')) + '</dt><dd>' + esc(t('sub_fields', contactVersion(c), c.props.length)) + '</dd>' +
         '</dl></div>';
     });
@@ -953,7 +971,8 @@ function renderTrash() {
   for (const c of list) {
     html += '<div class="trash-row">' +
       '<div class="info"><div class="nm">' + esc(contactName(c) || t('no_name')) + '</div>' +
-      '<div class="sub">' + esc(contactSummary(c)) + '</div></div>' +
+      '<div class="sub">' + esc(contactSummary(c)) + '</div>' +
+      '<div class="sub source-files">' + esc(t('source_files') + ': ' + sourceFilesText(c)) + '</div></div>' +
       '<button class="small" data-action="restore" data-cid="' + esc(c.id) + '">' + esc(t('restore')) + '</button>' +
       '<button class="small danger" data-action="purge" data-cid="' + esc(c.id) + '">' + esc(t('purge')) + '</button>' +
       '</div>';
@@ -975,7 +994,8 @@ function openEdit(cid) {
   if (!c) return;
   const modal = document.getElementById('modal');
   modal.innerHTML =
-    '<div class="modal-box"><h2>' + esc(t('edit_title')) + '</h2><form id="edit-form" data-cid="' + esc(cid) + '">' +
+    '<div class="modal-box"><h2>' + esc(t('edit_title')) + '</h2>' +
+    '<p class="source-files">' + esc(t('source_files') + ': ' + sourceFilesText(c)) + '</p><form id="edit-form" data-cid="' + esc(cid) + '">' +
     '<label for="ef-fn">' + esc(t('fld_name')) + '</label><input type="text" id="ef-fn" name="fn" value="' + esc(contactName(c)) + '">' +
     '<label for="ef-org">' + esc(t('fld_org')) + '</label><input type="text" id="ef-org" name="org" value="' + esc(getValues(c, 'ORG')[0] || '') + '">' +
     '<label for="ef-title">' + esc(t('fld_title')) + '</label><input type="text" id="ef-title" name="title" value="' + esc(getValues(c, 'TITLE')[0] || '') + '">' +
@@ -1089,10 +1109,11 @@ function mergeAllSafe() {
 async function loadFiles(files) {
   if (!files || !files.length) return;
   let all = [];
-  for (const f of files) {
+  // Snapshot the FileList before the file input is cleared or the drop event ends.
+  for (const f of Array.from(files)) {
     try {
       const text = await f.text();
-      all = all.concat(parseVCF(text));
+      all = all.concat(parseVCF(text, f.name));
     } catch (e) {
       toast(t('toast_read_error', f.name), true);
     }

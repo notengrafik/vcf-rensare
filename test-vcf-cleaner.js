@@ -150,6 +150,21 @@ eq('befintligt N behålls vid merge', V.getValues(mN, 'N')[0], 'Eriksson;Erik;;;
 eq('merge behåller nya fält från båda', V.contactEmails(mN), ['erik@example.se']);
 eq('merge behåller båda telefoner', V.contactPhones(mN).length, 2);
 
+console.log('== Källfiler / source files ==');
+const sourceA = V.parseVCF(vcf1, 'phone <old>.vcf');
+const sourceB = V.parseVCF(vcf1, 'cloud.vcf');
+eq('varje inläst kort har rätt källfil', sourceA.map(c => c.sourceFiles),
+  [['phone <old>.vcf'], ['phone <old>.vcf'], ['phone <old>.vcf']]);
+eq('utan filnamn är källan okänd', cards1[0].sourceFiles, []);
+const sourceMerged = V.mergeContacts([sourceA[0], sourceB[0], sourceA[1]]);
+eq('merge behåller unika källfiler', sourceMerged.sourceFiles, ['phone <old>.vcf', 'cloud.vcf']);
+eq('merge ändrar inte ursprunglig källfil', sourceA[0].sourceFiles, ['phone <old>.vcf']);
+eq('källfiler behålls vid ytterligare merge',
+  V.mergeContacts([sourceMerged, V.parseVCF(vcf1, 'backup.vcf')[0]]).sourceFiles,
+  ['phone <old>.vcf', 'cloud.vcf', 'backup.vcf']);
+eq('källfil skrivs inte till VCF', V.serializeVCF(sourceA), V.serializeVCF(cards1));
+eq('källfil skrivs inte till CSV', V.serializeCSV(sourceA), V.serializeCSV(cards1));
+
 console.log('== Serialisering ==');
 const out = V.serializeVCF([m, b]);
 ok('innehåller BEGIN/END', out.indexOf('BEGIN:VCARD') !== -1 && out.indexOf('END:VCARD') !== -1);

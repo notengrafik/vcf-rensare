@@ -165,6 +165,77 @@ eq('källfiler behålls vid ytterligare merge',
 eq('källfil skrivs inte till VCF', V.serializeVCF(sourceA), V.serializeVCF(cards1));
 eq('källfil skrivs inte till CSV', V.serializeCSV(sourceA), V.serializeCSV(cards1));
 
+console.log('== Interactive merge ==');
+const interactiveA = V.parseVCF([
+  'BEGIN:VCARD', 'VERSION:3.0', 'FN:Old Name', 'N:Name;Old;;;',
+  'UID:old-id', 'REV:20200101T000000Z', 'PRODID:old-app',
+  'TEL;TYPE=HOME:111111111', 'EMAIL;TYPE=WORK:old@example.org',
+  'item1.TEL;TYPE=CELL:222222222', 'item1.X-ABLabel:Private',
+  'PHOTO;ENCODING=b;TYPE=JPEG:YWJj', 'NOTE:Case Matters', 'X-CUSTOM:shared',
+  'END:VCARD'
+].join('\r\n'), 'old.vcf')[0];
+const interactiveB = V.parseVCF([
+  'BEGIN:VCARD', 'VERSION:4.0', 'FN:Correct Name', 'N:Name;Correct;;;',
+  'UID:new-id', 'TEL;TYPE=WORK:333333333', 'EMAIL;TYPE=WORK:new@example.org',
+  'ADR;TYPE=HOME:;;New Street;City;;12345;Country',
+  'item1.TEL;TYPE=CELL:444444444', 'item1.X-ABLabel:Work',
+  'PHOTO;ENCODING=b;TYPE=JPEG:ZGVm', 'NOTE:case matters', 'X-CUSTOM:shared',
+  'END:VCARD'
+].join('\r\n'), 'current.vcf')[0];
+const snapshot = JSON.stringify([interactiveA, interactiveB]);
+const draft = V.createMergeDraft([interactiveA, interactiveB]);
+const field = (card, name, value) => draft[card].props.find(p => p.name === name && (value === undefined || p.value === value));
+let preview = V.resolveInteractiveMerge(draft);
+eq('primary FN shown initially', V.getValues(preview.contact, 'FN'), ['Old Name']);
+eq('primary N shown initially', V.getValues(preview.contact, 'N'), ['Name;Old;;;']);
+eq('alternate names explicitly marked', preview.statuses[1][draft[1].props.indexOf(field(1, 'FN'))], 'merge_other_singleton');
+eq('exact duplicate custom field deduplicated', V.getValues(preview.contact, 'X-CUSTOM'), ['shared']);
+eq('distinct binary values kept', V.getValues(preview.contact, 'PHOTO'), ['YWJj', 'ZGVm']);
+eq('distinct case-sensitive values kept', V.getValues(preview.contact, 'NOTE'), ['Case Matters', 'case matters']);
+eq('primary UID selected', V.getValues(preview.contact, 'UID'), ['old-id']);
+eq('metadata omission visible', preview.statuses[0][draft[0].props.indexOf(field(0, 'REV'))], 'merge_export_skip');
+field(0, 'FN').included = false;
+field(0, 'N').included = false;
+field(0, 'UID').included = false;
+field(0, 'TEL', '111111111').included = false;
+field(0, 'EMAIL').included = false;
+field(1, 'ADR').value = ';;Corrected Street;City;;12345;Country';
+field(1, 'FN').value = 'Corrected Name';
+field(1, 'N').value = 'Name;Corrected;;;';
+preview = V.resolveInteractiveMerge(draft);
+eq('unchecked primary FN falls back to edited secondary', V.getValues(preview.contact, 'FN'), ['Corrected Name']);
+eq('unchecked primary N falls back to edited secondary', V.getValues(preview.contact, 'N'), ['Name;Corrected;;;']);
+eq('unchecked primary UID falls back to next', V.getValues(preview.contact, 'UID'), ['new-id']);
+eq('outdated phone omitted', V.contactPhones(preview.contact), ['222222222', '333333333', '444444444']);
+eq('outdated email omitted', V.contactEmails(preview.contact), ['new@example.org']);
+eq('corrected ADR preserved', V.getValues(preview.contact, 'ADR'), [';;Corrected Street;City;;12345;Country']);
+eq('edited address retains params', V.getProps(preview.contact, 'ADR')[0].params, {TYPE: ['HOME']});
+const grouped = V.getProps(preview.contact, 'TEL').filter(p => p.group);
+ok('colliding group IDs remapped', grouped[0].group !== grouped[1].group);
+eq('group labels remain associated with the right phones', grouped.map(p =>
+  V.getProps(preview.contact, 'X-ABLABEL').find(label => label.group === p.group).value), ['Private', 'Work']);
+eq('source files retained', preview.contact.sourceFiles, ['old.vcf', 'current.vcf']);
+eq('source cards unaffected by editing or resolving drafts', JSON.stringify([interactiveA, interactiveB]), snapshot);
+const interactiveExport = V.serializeVCF([preview.contact]);
+ok('no source filenames in exported VCF', !interactiveExport.includes('old.vcf') && !interactiveExport.includes('current.vcf'));
+eq('roundtrip preserves edited name', V.contactName(V.parseVCF(interactiveExport)[0]), 'Corrected Name');
+eq('roundtrip preserves distinct binary fields', V.getValues(V.parseVCF(interactiveExport)[0], 'PHOTO'), ['YWJj', 'ZGVm']);
+eq('roundtrip keeps groups separate', V.getProps(V.parseVCF(interactiveExport)[0], 'X-ABLABEL').map(p => p.group), grouped.map(p => p.group));
+field(1, 'FN').value = '   ';
+preview = V.resolveInteractiveMerge(draft);
+eq('missing FN generated from structured name', V.getValues(preview.contact, 'FN'), ['Corrected Name']);
+ok('generated FN explicitly marked', preview.entries.find(e => e.prop.name === 'FN').cardIndex === null);
+field(1, 'FN').value = 'Given Family; Test';
+field(1, 'N').value = ';;;;';
+preview = V.resolveInteractiveMerge(draft);
+eq('missing N generated with escaped separators', V.getValues(preview.contact, 'N'), ['Family\\; Test;Given;;;']);
+field(1, 'FN').included = false;
+ok('merge prevented with no valid name', !V.resolveInteractiveMerge(draft).valid);
+const noNames = V.createMergeDraft([V.parseVCF('BEGIN:VCARD\r\nTEL:123456789\r\nEND:VCARD')[0], interactiveA]);
+ok('missing FN and N can be entered', noNames[0].props.some(p => p.name === 'FN') && noNames[0].props.some(p => p.name === 'N'));
+noNames[0].props.find(p => p.name === 'FN').value = 'New contact';
+eq('newly entered name selected', V.contactName(V.resolveInteractiveMerge(noNames).contact), 'New contact');
+
 console.log('== Serialisering ==');
 const out = V.serializeVCF([m, b]);
 ok('innehåller BEGIN/END', out.indexOf('BEGIN:VCARD') !== -1 && out.indexOf('END:VCARD') !== -1);

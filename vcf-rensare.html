@@ -80,6 +80,32 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .modal-box h2 { margin-top: 0; }
 .modal-box label { display: block; font-size: .8rem; color: var(--muted); margin: 10px 0 3px; font-weight: 600; }
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+
+.modal-box.merge-modal { max-width: 1300px; margin-top: 0; }
+.merge-modal h3 { margin: 0 0 8px; }
+.merge-grid { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(280px, 1fr); align-items: start; gap: 12px; overflow-x: auto; padding: 4px 2px 12px; }
+.merge-card { min-width: 0; border: 1px solid var(--line); background: var(--bg); border-radius: 10px; padding: 12px; overflow-wrap: anywhere; }
+.merge-card h3 { font-size: 1rem; }
+.merge-field { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 8px; }
+.merge-field textarea { resize: vertical; min-height: 44px; margin: 4px 0; }
+.merge-field .merge-keep { display: flex; align-items: flex-start; gap: 6px; margin: 0; color: var(--ink); }
+.merge-keep input { flex-shrink: 0; margin-top: 3px; }
+.merge-field .merge-status { font-size: .78rem; color: var(--muted); }
+.merge-field[data-status="merge_kept"] .merge-status { color: var(--ok); font-weight: 600; }
+.merge-field[data-status="merge_excluded"] textarea { opacity: .65; }
+.merge-help, .merge-source { color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
+.merge-preview { background: var(--group); border: 1px solid var(--line); padding: 12px; border-radius: 10px; margin-bottom: 12px; overflow-wrap: anywhere; }
+.merge-preview dl, .merge-output dl { margin: 0; }
+.merge-preview dt, .merge-output dt { font-weight: 600; margin-top: 8px; }
+.merge-preview dd, .merge-output dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.merge-output { border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+.merge-output summary { cursor: pointer; font-weight: 600; }
+.merge-modal .modal-actions { flex-wrap: wrap; }
+@media (max-width: 600px) {
+  #modal { padding: 8px; }
+  .modal-box.merge-modal { padding: 12px; }
+  .merge-grid { grid-auto-columns: minmax(245px, 85%); }
+}
 #toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(80px); background: #323639; color: #fff; padding: 10px 20px; border-radius: 999px; font-size: .88rem; opacity: 0; transition: transform .25s, opacity .25s; z-index: 60; pointer-events: none; max-width: 90vw; }
 #toast.show { transform: translateX(-50%) translateY(0); opacity: 1; }
 #toast.err { background: var(--danger-dark); }
@@ -179,6 +205,33 @@ const I18N = {
     source_unknown: 'Okänd',
     keep_primary: 'Behåll som primär',
     merge_selected: 'Slå ihop markerade ({0})',
+    merge_interactive: 'Slå ihop markerade interaktivt',
+    merge_title: 'Interaktiv sammanslagning',
+    merge_instruction: 'Jämför korten från vänster till höger (primärt kort först). Avmarkera fält som ska utelämnas eller redigera deras värden. För FN, N och UID väljs det första kvarvarande, icke-tomma värdet separat. Kontrollera att FN och N hör ihop.',
+    merge_card: 'Kort {0}',
+    merge_primary: 'Primärt kort',
+    merge_preview: 'Förhandsvisning av sammanslagningen',
+    merge_output: 'Alla fält som exporteras',
+    merge_generated: 'Skapas automatiskt – kontrollera resultatet',
+    merge_name_sources_differ: 'FN och N kommer från olika kort. Kontrollera att båda namnen är korrekta.',
+    merge_no_name: 'Behåll eller fyll i minst ett namnfält (FN eller N).',
+    merge_fn: 'FN – Visningsnamn',
+    merge_n: 'N – Strukturerat namn',
+    merge_n_hint: 'Efternamn;Förnamn;Ytterligare namn;Prefix;Suffix',
+    merge_adr_hint: 'Box;Utökad adress;Gatuadress;Ort;Region;Postnummer;Land',
+    merge_org_hint: 'Organisation;Avdelning (semikolon mellan delarna)',
+    merge_keep: 'Behåll {0}',
+    merge_kept: 'Behålls',
+    merge_excluded: 'Utelämnas',
+    merge_export_skip: 'Exporteras inte (VERSION skrivs som 3.0)',
+    merge_other_singleton: 'Ett tidigare värde väljs',
+    merge_duplicate: 'Identiskt fält finns redan',
+    merge_empty: 'Tomt värde',
+    merge_binary: 'Binärt fält ({0} tecken) – kan behållas eller utelämnas',
+    merge_commit: 'Slå ihop kontakter',
+    merge_originals: 'Alla ursprungliga kort flyttas oförändrade till papperskorgen. Ett nytt kort skapas.',
+    merge_complete: 'Slog ihop {0} kort. Alla original finns i papperskorgen.',
+    merge_stale: 'Kontakterna har ändrats. Öppna sammanslagningen på nytt.',
     dismiss_group: 'Avfärda – inte dubbletter',
     trash_empty: 'Papperskorgen är tom.',
     trash_info: '{0} kontakter i papperskorgen – de exporteras inte.',
@@ -268,6 +321,33 @@ const I18N = {
     source_unknown: 'Unknown',
     keep_primary: 'Keep as primary',
     merge_selected: 'Merge selected ({0})',
+    merge_interactive: 'Merge selected interactively',
+    merge_title: 'Interactive merge',
+    merge_instruction: 'Compare the cards from left to right (primary card first). Uncheck fields to omit them or edit their values. For FN, N and UID, the first remaining non-empty value is selected separately. Check that FN and N agree.',
+    merge_card: 'Card {0}',
+    merge_primary: 'Primary card',
+    merge_preview: 'Merged contact preview',
+    merge_output: 'All fields to be exported',
+    merge_generated: 'Generated automatically – check the result',
+    merge_name_sources_differ: 'FN and N come from different cards. Check that both names are correct.',
+    merge_no_name: 'Keep or enter at least one name field (FN or N).',
+    merge_fn: 'FN – Formatted name',
+    merge_n: 'N – Structured name',
+    merge_n_hint: 'Family;Given;Additional;Prefix;Suffix',
+    merge_adr_hint: 'PO box;Extended address;Street;City;Region;Postal code;Country',
+    merge_org_hint: 'Organization;Department (semicolon between components)',
+    merge_keep: 'Keep {0}',
+    merge_kept: 'Retained',
+    merge_excluded: 'Omitted',
+    merge_export_skip: 'Not exported (VERSION becomes 3.0)',
+    merge_other_singleton: 'An earlier value is selected',
+    merge_duplicate: 'Identical field already retained',
+    merge_empty: 'Empty value',
+    merge_binary: 'Binary field ({0} characters) – keep or omit',
+    merge_commit: 'Merge contacts',
+    merge_originals: 'All original cards are moved to Trash unchanged. A new card is created.',
+    merge_complete: 'Merged {0} cards. All originals are in Trash.',
+    merge_stale: 'The contacts have changed. Reopen the merge editor.',
     dismiss_group: 'Dismiss – not duplicates',
     trash_empty: 'Trash is empty.',
     trash_info: '{0} contacts in trash – they are not exported.',
@@ -618,7 +698,7 @@ function findDuplicateGroups(contacts) {
 }
 
 function cloneProp(p) {
-  return { group: p.group || null, name: p.name, params: Object.assign({}, p.params), value: p.value, binary: !!p.binary };
+  return { group: p.group || null, name: p.name, params: Object.fromEntries(Object.entries(p.params).map(([k, values]) => [k, values.slice()])), value: p.value, binary: !!p.binary };
 }
 
 function propSig(p) {
@@ -687,6 +767,104 @@ function orderProps(props) {
     return i === -1 ? 50 : i;
   };
   return props.slice().sort((a, b) => (rank(a) - rank(b)) || a.name.localeCompare(b.name));
+}
+
+// The interactive editor works on private copies, never the originals.
+function createMergeDraft(list) {
+  return list.map(c => {
+    const props = orderProps(c.props).map(p => Object.assign(cloneProp(p), { included: true }));
+    // Make it possible to supply missing names without altering the input card.
+    for (const name of ['FN', 'N']) {
+      if (!props.some(p => p.name === name)) {
+        props.unshift({ group: null, name, params: {}, value: '', binary: false, included: true });
+      }
+    }
+    return { id: c.id, originalName: contactName(c), sourceFiles: (c.sourceFiles || []).slice(), props: orderProps(props) };
+  });
+}
+
+// Unlike the quick merge, use exact equality: different capitalization, types,
+// payloads or group associations may convey information the user wants to keep.
+function exactPropSig(p) {
+  return JSON.stringify([p.group, p.name, Object.keys(p.params).sort().map(k => [k, p.params[k]]), p.value, p.binary]);
+}
+
+function nonemptyMergeProp(p) {
+  return p.name === 'N'
+    ? splitUnescaped(p.value, ';').some(part => unescapeText(part).trim())
+    : !!p.value.trim();
+}
+
+function resolveInteractiveMerge(draft) {
+  const statuses = draft.map(c => c.props.map(() => 'merge_excluded'));
+  const entries = [];
+  const seen = new Set();
+  const singletons = new Set();
+  const claimedGroups = new Set();
+  const reservedGroups = new Set(draft.flatMap(c => c.props.map(p => p.group).filter(Boolean)));
+  let groupSeq = 0;
+  draft.forEach((card, cardIndex) => {
+    // vCard group identifiers are local to a card. Preserve the association
+    // between e.g. item1.TEL and item1.X-ABLabel, but avoid collisions.
+    const groups = new Map();
+    card.props.forEach((p, propIndex) => {
+      if (!p.included) return;
+      if (WRITE_SKIP.includes(p.name)) {
+        statuses[cardIndex][propIndex] = 'merge_export_skip';
+        return;
+      }
+      if (['FN', 'N', 'UID'].includes(p.name)) {
+        if (!nonemptyMergeProp(p)) {
+          statuses[cardIndex][propIndex] = 'merge_empty';
+          return;
+        }
+        if (singletons.has(p.name)) {
+          statuses[cardIndex][propIndex] = 'merge_other_singleton';
+          return;
+        }
+        singletons.add(p.name);
+      }
+      const prop = cloneProp(p);
+      if (prop.group) {
+        if (!groups.has(prop.group)) {
+          let group = prop.group;
+          if (claimedGroups.has(group)) {
+            do { group = 'ITEM' + (++groupSeq); } while (reservedGroups.has(group) || claimedGroups.has(group));
+          }
+          groups.set(prop.group, group);
+          claimedGroups.add(group);
+        }
+        prop.group = groups.get(prop.group);
+      }
+      const key = exactPropSig(prop);
+      if (seen.has(key)) {
+        statuses[cardIndex][propIndex] = 'merge_duplicate';
+        return;
+      }
+      seen.add(key);
+      entries.push({ prop, cardIndex, propIndex });
+      statuses[cardIndex][propIndex] = 'merge_kept';
+    });
+  });
+  const fn = entries.find(e => e.prop.name === 'FN');
+  const n = entries.find(e => e.prop.name === 'N');
+  const generated = (name, value) => ({ prop: { group: null, name, params: {}, value, binary: false }, cardIndex: null });
+  if (!fn && n) {
+    const parts = splitUnescaped(n.prop.value, ';').map(unescapeText);
+    // N is family;given;additional;prefix;suffix, not display order.
+    entries.push(generated('FN', [parts[3], parts[1], parts[2], parts[0], parts[4]].filter(Boolean).join(' ').trim()));
+  }
+  if (!n && fn) {
+    const parts = fn.prop.value.trim().split(/\s+/);
+    const given = parts.shift() || '';
+    entries.push(generated('N', [parts.join(' '), given, '', '', ''].map(escapeText).join(';')));
+  }
+  return {
+    entries,
+    statuses,
+    valid: !!(fn || n),
+    contact: { props: orderProps(entries.map(e => e.prop)), trashed: false, sourceFiles: collectSourceFiles(draft) }
+  };
 }
 
 function serializeProp(p) {
@@ -768,6 +946,7 @@ function serializeCSV(contacts) {
 
 const api = {
   parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts,
+  createMergeDraft, resolveInteractiveMerge,
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
   normPhone, phoneKey, normName, normEmail, stripDiacritics, unescapeText, escapeText,
   getValues, getProps, pairScore, contactKey, t, I18N,
@@ -784,7 +963,9 @@ const state = {
   dismissed: new Set(),
   view: 'contacts',
   search: '',
-  selected: new Set()
+  selected: new Set(),
+  mergeDraft: null,
+  mergeTrigger: null
 };
 
 function esc(s) {
@@ -951,6 +1132,7 @@ function renderDupes() {
     });
     html += '</div><div class="group-foot">' +
       '<button class="primary" data-action="merge-group" data-gid="' + esc(g.id) + '">' + esc(t('merge_selected', g.contacts.length)) + '</button>' +
+      '<button data-action="merge-group-interactive" data-gid="' + esc(g.id) + '">' + esc(t('merge_interactive')) + '</button>' +
       '<button data-action="dismiss-group" data-gid="' + esc(g.id) + '">' + esc(t('dismiss_group')) + '</button>' +
       '</div></div>';
   }
@@ -1036,9 +1218,130 @@ function saveEdit(cid, form) {
   toast(t('toast_updated'));
 }
 
+function mergePropertyLabel(p) {
+  const name = p.name === 'FN' ? t('merge_fn') : p.name === 'N' ? t('merge_n') : p.name;
+  return (p.group ? p.group + '.' : '') + name +
+    Object.keys(p.params).sort().map(k => ';' + k + '=' + p.params[k].join(',')).join('');
+}
+
+function mergeValueText(p) {
+  return p.binary ? t('merge_binary', p.value.length) : p.value;
+}
+
+function mergeCardLabel(cardIndex) {
+  const card = state.mergeDraft[cardIndex];
+  return t('merge_card', cardIndex + 1) + ' · ' + sourceFilesText(card);
+}
+
+function mergeFieldHTML(p, cardIndex, propIndex) {
+  const key = cardIndex + '-' + propIndex;
+  const label = mergePropertyLabel(p);
+  const readonly = WRITE_SKIP.includes(p.name);
+  const hint = { N: 'merge_n_hint', ADR: 'merge_adr_hint', ORG: 'merge_org_hint' }[p.name];
+  const attrs = ' data-merge-card="' + cardIndex + '" data-merge-prop="' + propIndex + '"';
+  return '<div class="merge-field" id="merge-field-' + key + '">' +
+    (readonly ? '<strong>' + esc(label) + '</strong>' :
+      '<label class="merge-keep"><input type="checkbox" class="merge-include"' + attrs +
+      ' checked aria-label="' + esc(t('merge_keep', label)) + '"><span>' + esc(label) + '</span></label>') +
+    (p.binary || readonly ? '<div class="merge-help">' + esc(mergeValueText(p)) + '</div>' :
+      (hint ? '<div class="merge-help" id="merge-hint-' + key + '">' + esc(t(hint)) + '</div>' : '') +
+      '<textarea rows="' + (p.value.includes('\n') || p.name === 'NOTE' ? 3 : 2) +
+      '" class="merge-value"' + attrs + ' aria-label="' + esc(label) + '"' +
+      (hint ? ' aria-describedby="merge-hint-' + key + '"' : '') + '>\n' + esc(p.value) + '</textarea>') +
+    '<div class="merge-status" id="merge-status-' + key + '"></div></div>';
+}
+
+function updateMergePreview() {
+  const resolved = resolveInteractiveMerge(state.mergeDraft);
+  const entryHTML = e => '<dt>' + esc(mergePropertyLabel(e.prop)) + '</dt><dd>' +
+    esc(mergeValueText(e.prop)) + '</dd><dd class="merge-source">' +
+    esc(e.cardIndex === null ? t('merge_generated') : mergeCardLabel(e.cardIndex)) + '</dd>';
+  const names = ['FN', 'N'].map(name => resolved.entries.find(e => e.prop.name === name)).filter(Boolean);
+  const differentNameSources = names.length === 2 && names.every(e => e.cardIndex !== null) &&
+    names[0].cardIndex !== names[1].cardIndex;
+  document.getElementById('merge-name-preview').innerHTML = resolved.valid
+    ? '<dl>' + names.map(entryHTML).join('') + '</dl>' +
+      (differentNameSources ? '<p class="merge-help">' + esc(t('merge_name_sources_differ')) + '</p>' : '')
+    : '<p>' + esc(t('merge_no_name')) + '</p>';
+  const byProp = new Map(resolved.entries.map(e => [e.prop, e]));
+  document.getElementById('merge-output-fields').innerHTML =
+    '<dl><dt>VERSION</dt><dd>3.0</dd>' +
+    resolved.contact.props.map(p => entryHTML(byProp.get(p))).join('') + '</dl>';
+  resolved.statuses.forEach((card, i) => card.forEach((status, j) => {
+    document.getElementById('merge-field-' + i + '-' + j).dataset.status = status;
+    document.getElementById('merge-status-' + i + '-' + j).textContent = t(status);
+  }));
+  document.getElementById('merge-submit').disabled = !resolved.valid;
+}
+
+function openInteractiveMerge(gid, trigger) {
+  const selection = selectedGroupContacts(gid);
+  if (!selection) return;
+  state.mergeDraft = createMergeDraft(selection.ordered);
+  state.mergeTrigger = trigger;
+  const modal = document.getElementById('modal');
+  modal.innerHTML = '<div class="modal-box merge-modal"><h2 id="merge-title" tabindex="-1">' + esc(t('merge_title')) +
+    '</h2><p>' + esc(t('merge_instruction')) + '</p>' +
+    '<form id="merge-form"><div class="merge-preview"><h3>' + esc(t('merge_preview')) + '</h3>' +
+      '<div id="merge-name-preview" aria-live="polite"></div></div>' +
+    '<div class="merge-grid">' + state.mergeDraft.map((c, i) =>
+      '<section class="merge-card"><h3>' + esc(t('merge_card', i + 1)) + ' · ' +
+      esc(c.originalName || t('no_name')) + '</h3>' +
+      (i === 0 ? '<div class="merge-help">' + esc(t('merge_primary')) + '</div>' : '') +
+      '<div class="merge-source">' + esc(t('source_files') + ': ' + sourceFilesText(c)) + '</div>' +
+      c.props.map((p, j) => mergeFieldHTML(p, i, j)).join('') + '</section>').join('') + '</div>' +
+    '<details class="merge-output"><summary>' + esc(t('merge_output')) + '</summary>' +
+    '<div id="merge-output-fields"></div></details><p class="merge-help">' + esc(t('merge_originals')) + '</p>' +
+    '<div class="modal-actions"><button type="button" data-action="close-modal">' + esc(t('cancel')) + '</button>' +
+    '<button type="submit" class="primary" id="merge-submit">' + esc(t('merge_commit')) + '</button></div></form></div>';
+  modal.setAttribute('aria-labelledby', 'merge-title');
+  modal.classList.add('open');
+  // Keep the underlying app and its shortcuts out of the modal's focus order.
+  document.querySelectorAll('header, main, footer').forEach(el => { el.inert = true; });
+  updateMergePreview();
+  document.getElementById('merge-title').focus();
+  document.getElementById('merge-form').addEventListener('input', e => {
+    const el = e.target;
+    if (!el.matches('.merge-include, .merge-value')) return;
+    const p = state.mergeDraft[Number(el.dataset.mergeCard)].props[Number(el.dataset.mergeProp)];
+    if (el.classList.contains('merge-include')) p.included = el.checked;
+    else p.value = el.value;
+    updateMergePreview();
+  });
+}
+
+function commitInteractiveMerge() {
+  if (!state.mergeDraft) return;
+  const resolved = resolveInteractiveMerge(state.mergeDraft);
+  if (!resolved.valid) return;
+  const ids = new Set(state.mergeDraft.map(c => c.id));
+  const originals = activeContacts().filter(c => ids.has(c.id));
+  if (originals.length !== ids.size) {
+    closeModal();
+    toast(t('merge_stale'), true);
+    return;
+  }
+  // Unlike the quick merge, preserve even the primary card for recovery.
+  const merged = Object.assign({ id: 'c' + (++contactSeq) }, resolved.contact);
+  originals.forEach(c => { c.trashed = true; state.selected.delete(c.id); });
+  state.contacts.push(merged);
+  closeModal();
+  recompute();
+  toast(t('merge_complete', originals.length));
+}
+
 function closeModal() {
-  document.getElementById('modal').classList.remove('open');
-  document.getElementById('modal').innerHTML = '';
+  const modal = document.getElementById('modal');
+  modal.classList.remove('open');
+  modal.innerHTML = '';
+  if (state.mergeDraft) {
+    modal.removeAttribute('aria-labelledby');
+    document.querySelectorAll('header, main, footer').forEach(el => { el.inert = false; });
+    const trigger = state.mergeTrigger;
+    state.mergeDraft = null;
+    state.mergeTrigger = null;
+    if (trigger && trigger.isConnected) trigger.focus();
+  }
 }
 
 function trashContact(cid) {
@@ -1064,7 +1367,7 @@ function purgeContact(cid) {
   recompute();
 }
 
-function mergeGroupById(gid) {
+function selectedGroupContacts(gid) {
   const g = state.groups.find(x => x.id === gid);
   if (!g) return;
   const checkedBoxes = Array.from(document.querySelectorAll('.dupe-check[data-gid="' + gid + '"]:checked'));
@@ -1076,6 +1379,14 @@ function mergeGroupById(gid) {
   const byId = {};
   state.contacts.forEach(c => { byId[c.id] = c; });
   const ordered = [byId[primaryId]].concat(checked.filter(id => id !== primaryId).map(id => byId[id]));
+  return { group: g, ordered };
+}
+
+function mergeGroupById(gid) {
+  const selection = selectedGroupContacts(gid);
+  if (!selection) return;
+  const { group: g, ordered } = selection;
+  const primaryId = ordered[0].id;
   const merged = mergeContacts(ordered);
   const others = ordered.slice(1);
   state.contacts = state.contacts.map(c => {
@@ -1190,6 +1501,7 @@ function initUI() {
     else if (action === 'restore') restoreContact(cid);
     else if (action === 'purge') purgeContact(cid);
     else if (action === 'merge-group') mergeGroupById(gid);
+    else if (action === 'merge-group-interactive') openInteractiveMerge(gid, el);
     else if (action === 'merge-safe') mergeAllSafe();
     else if (action === 'dismiss-group') {
       const g = state.groups.find(x => x.id === gid);
@@ -1242,7 +1554,10 @@ function initUI() {
   });
 
   document.addEventListener('submit', e => {
-    if (e.target.id === 'edit-form') {
+    if (e.target.id === 'merge-form') {
+      e.preventDefault();
+      commitInteractiveMerge();
+    } else if (e.target.id === 'edit-form') {
       e.preventDefault();
       saveEdit(e.target.dataset.cid, e.target);
     }

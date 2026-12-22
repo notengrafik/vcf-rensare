@@ -30,6 +30,11 @@ main { max-width: 1150px; margin: 0 auto; padding: 18px 16px 60px; }
 #dropzone.compact { padding: 10px 16px; font-size: .85rem; color: var(--muted); }
 #dropzone .big { font-size: 1.05rem; font-weight: 600; }
 #dropzone .hint { color: var(--muted); font-size: .85rem; margin-top: 4px; }
+.import-status { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 12px 0; padding: 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); font-weight: 600; }
+.import-spinner { flex: 0 0 24px; width: 24px; height: 24px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: import-spin .8s linear infinite; will-change: transform; }
+@keyframes import-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .import-spinner { animation: none; will-change: auto; } }
+
 .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 14px 0 6px; }
 .toolbar .stats { color: var(--muted); font-size: .85rem; margin-right: auto; }
 button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 7px 14px; cursor: pointer; }
@@ -180,6 +185,11 @@ footer { text-align: center; color: var(--muted); font-size: .78rem; padding: 18
   </div>
   <input type="file" id="file-input" accept=".vcf,.vcard,text/vcard,text/x-vcard" multiple class="hidden">
 
+  <div id="import-status" class="import-status hidden" role="status">
+    <span class="import-spinner" aria-hidden="true"></span>
+    <span id="import-status-text" data-i18n="import_reading">Läser in kontakter…</span>
+  </div>
+
   <div id="app" class="hidden">
     <div class="toolbar">
       <span class="stats" id="stats"></span>
@@ -216,6 +226,9 @@ const I18N = {
     drop_hint: 'Flera filer går bra – kontakterna slås ihop till en lista innan du städar. Stöder vCard 2.1, 3.0 och 4.0.',
     drop_big_added: 'Lägg till fler .vcf-filer – klicka eller dra hit',
     drop_hint_added: 'Nya kontakter läggs till befintliga och dubblettförslagen uppdateras.',
+    import_reading: 'Läser in kontakter…',
+    import_checking: 'Söker efter dubbletter…',
+    import_error: 'Ett fel uppstod när kontakterna lästes in.',
     search_placeholder: 'Sök namn, telefon, e-post…',
     export_vcf: 'Ladda ner renad VCF',
     export_csv: 'Exportera CSV',
@@ -354,6 +367,9 @@ const I18N = {
     drop_hint: 'Multiple files work – contacts are combined into one list before you clean up. Supports vCard 2.1, 3.0 and 4.0.',
     drop_big_added: 'Add more .vcf files – click or drag here',
     drop_hint_added: 'New contacts are added to the existing ones and duplicate suggestions are updated.',
+    import_reading: 'Loading contacts…',
+    import_checking: 'Checking for duplicates…',
+    import_error: 'An error occurred while loading contacts.',
     search_placeholder: 'Search name, phone, email…',
     export_vcf: 'Download cleaned VCF',
     export_csv: 'Export CSV',
@@ -1671,8 +1687,51 @@ function csvOmitsLabelsOrPhotos(contacts) {
     GROUP_LABEL_PROPS.includes(p.name) || (isLabeledProp(p) && ((p.params.TYPE || []).length || (p.params.PREF || []).length))));
 }
 
+// Keep a single loading lifecycle for files picked or dropped while reading.
+// The FileList must be copied synchronously, before the input is cleared.
+function createFileImporter({ setStage, waitForPaint, onReadError, finish }) {
+  const pending = [];
+  let active = null;
+  async function run() {
+    const all = [];
+    try {
+      setStage('import_reading');
+      // Allow the loading indicator to paint before any synchronous parsing.
+      await waitForPaint();
+      do {
+        while (pending.length) {
+          const file = pending.shift();
+          try {
+            const text = await file.text();
+            for (const contact of parseVCF(text, file.name)) all.push(contact);
+          } catch (error) {
+            onReadError(file, error);
+          }
+        }
+        if (all.length) {
+          setStage('import_checking');
+          await waitForPaint();
+          // A drop can arrive during the paint yield. Process it before
+          // revealing the final list, without flashing the loader off/on.
+          if (pending.length) setStage('import_reading');
+        }
+      } while (pending.length);
+      finish(all);
+    } finally {
+      setStage(null);
+    }
+  }
+  return function loadFiles(files) {
+    const snapshot = Array.from(files || []);
+    if (!snapshot.length) return active || Promise.resolve();
+    for (const file of snapshot) pending.push(file);
+    if (!active) active = run().finally(() => { active = null; });
+    return active;
+  };
+}
+
 const api = {
-  parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts,
+  parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts, createFileImporter,
   createMergeDraft, resolveInteractiveMerge, chooseMergeVariant, findMergeVariant, preserveMergeMetadataChoice, omitMergeValue, editorSnapshot, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, mergeColumnOrder, createEditDraft, editDraftProps, addCustomLabel,
   photoInfo, photoThumbnailSource, hasNameConflict, canAutoMergeGroup,
   multiplePhotoContacts, csvOmitsLabelsOrPhotos,
@@ -2400,26 +2459,56 @@ function mergeAllSafe() {
   toast(t('toast_safe_merged', safe.length));
 }
 
-async function loadFiles(files) {
-  if (!files || !files.length) return;
-  let all = [];
-  // Snapshot the FileList before the file input is cleared or the drop event ends.
-  for (const f of Array.from(files)) {
-    try {
-      const text = await f.text();
-      all = all.concat(parseVCF(text, f.name));
-    } catch (e) {
-      toast(t('toast_read_error', f.name), true);
-    }
+function setImportStage(stage) {
+  const status = document.getElementById('import-status');
+  const label = document.getElementById('import-status-text');
+  const app = document.getElementById('app');
+  status.classList.toggle('hidden', !stage);
+  app.inert = !!stage;
+  if (stage) {
+    label.dataset.i18n = stage;
+    label.textContent = t(stage);
+    app.setAttribute('aria-busy', 'true');
+  } else {
+    app.removeAttribute('aria-busy');
   }
-  if (!all.length) { toast(t('toast_no_contacts'), true); return; }
-  state.contacts = state.contacts.concat(all);
-  document.getElementById('app').classList.remove('hidden');
-  document.getElementById('dropzone').classList.add('compact');
-  document.querySelector('#dropzone .big').textContent = t('drop_big_added');
-  document.querySelector('#dropzone .hint').textContent = t('drop_hint_added');
-  recompute();
-  toast(t('toast_loaded', all.length, activeContacts().length));
+}
+
+function waitForImportPaint() {
+  // Two animation frames allow a real paint between the stage update and
+  // synchronous work. Hidden tabs may suspend animation frames, so use a
+  // timeout fallback rather than delaying imports until the tab is visible.
+  return new Promise(resolve => {
+    let first, second;
+    const timer = setTimeout(done, 150);
+    function done() {
+      clearTimeout(timer);
+      if (first !== undefined) cancelAnimationFrame(first);
+      if (second !== undefined) cancelAnimationFrame(second);
+      resolve();
+    }
+    first = requestAnimationFrame(() => { second = requestAnimationFrame(done); });
+  });
+}
+
+const loadFiles = createFileImporter({
+  setStage: setImportStage,
+  waitForPaint: waitForImportPaint,
+  onReadError: file => toast(t('toast_read_error', file.name), true),
+  finish: all => {
+    if (!all.length) { toast(t('toast_no_contacts'), true); return; }
+    state.contacts = state.contacts.concat(all);
+    recompute();
+    document.getElementById('app').classList.remove('hidden');
+    document.getElementById('dropzone').classList.add('compact');
+    document.querySelector('#dropzone .big').textContent = t('drop_big_added');
+    document.querySelector('#dropzone .hint').textContent = t('drop_hint_added');
+    toast(t('toast_loaded', all.length, activeContacts().length));
+  }
+});
+
+function importFiles(files) {
+  loadFiles(files).catch(() => toast(t('import_error'), true));
 }
 
 function applyLang() {
@@ -2459,10 +2548,10 @@ function initUI() {
 
   dropzone.addEventListener('click', () => fileInput.click());
   dropzone.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
-  fileInput.addEventListener('change', () => { loadFiles(fileInput.files); fileInput.value = ''; });
+  fileInput.addEventListener('change', () => { importFiles(fileInput.files); fileInput.value = ''; });
   ['dragenter', 'dragover'].forEach(ev => dropzone.addEventListener(ev, e => { e.preventDefault(); dropzone.classList.add('over'); }));
   ['dragleave', 'drop'].forEach(ev => dropzone.addEventListener(ev, e => { e.preventDefault(); dropzone.classList.remove('over'); }));
-  dropzone.addEventListener('drop', e => { loadFiles(e.dataTransfer.files); });
+  dropzone.addEventListener('drop', e => { importFiles(e.dataTransfer.files); });
 
   document.getElementById('search').addEventListener('input', e => {
     state.search = e.target.value;

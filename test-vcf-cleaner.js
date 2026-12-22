@@ -826,5 +826,86 @@ const dt = Date.now() - t0;
 ok('500 kontakter: grupper hittas på rimlig tid (' + dt + ' ms)', dt < 5000);
 eq('rätt antal dubblettgrupper vid 500 kontakter', gMany.length, 100);
 
-console.log('\n' + passed + ' godkända, ' + failed + ' misslyckade');
-process.exit(failed ? 1 : 0);
+async function testFileImportLifecycle() {
+  console.log('== Loading and queued imports ==');
+  const stages = [], paints = [], read = [], errors = [], results = [];
+  const file = (name, contents, fail = false) => ({
+    name, async text() {
+      read.push(name);
+      if (fail) throw new Error('test read failure');
+      return contents;
+    }
+  });
+  const flushTasks = () => new Promise(resolve => setImmediate(resolve));
+  const importer = V.createFileImporter({
+    setStage: stage => stages.push(stage),
+    waitForPaint: () => new Promise(resolve => paints.push(resolve)),
+    onReadError: f => errors.push(f.name),
+    finish: all => results.push({ all, stage: stages[stages.length - 1] })
+  });
+  await importer([]);
+  eq('no loading state on empty file selection', stages, []);
+  const files = [file('first.vcf', vcf1)];
+  const first = importer(files);
+  files.length = 0;
+  eq('loading stage set synchronously before reading files', stages, ['import_reading']);
+  eq('no file read before the first paint', read, []);
+  const queued = importer([file('broken.vcf', '', true)]);
+  ok('concurrent file selection shares loading lifecycle', queued === first);
+  paints.shift()();
+  await flushTasks();
+  eq('snapshotted FileList and queued file processed in order', read, ['first.vcf', 'broken.vcf']);
+  eq('read failure reported without aborting import', errors, ['broken.vcf']);
+  eq('duplicate detection stage appears before rendering', stages, ['import_reading', 'import_checking']);
+  eq('no final contact list before checking stage paints', results.length, 0);
+  const late = importer([file('added.vcf', 'BEGIN:VCARD\r\nFN:Later Contact\r\nEND:VCARD')]);
+  ok('file dropped during checking joins same import', late === first);
+  paints.shift()();
+  await flushTasks();
+  eq('checking remains visible until all queued files parsed', stages,
+    ['import_reading', 'import_checking', 'import_reading', 'import_checking']);
+  paints.shift()();
+  await first;
+  eq('one final commit before hiding loading state', results.map(r => [r.all.length, r.stage]), [[4, 'import_checking']]);
+  eq('each imported contact retains its source filename', results[0].all.map(c => c.sourceFiles), [
+    ['first.vcf'], ['first.vcf'], ['first.vcf'], ['added.vcf']]);
+  eq('indicator clears after rendering', stages[stages.length - 1], null);
+  const empty = importer([file('empty.vcf', 'not a vcard')]);
+  paints.shift()();
+  await empty;
+  eq('empty import clears loader without checking duplicates', stages.slice(-2), ['import_reading', null]);
+  eq('empty import finishes with no contacts', results[1].all, []);
+  const unreadable = importer([file('unreadable.vcf', '', true)]);
+  paints.shift()();
+  await unreadable;
+  eq('all-read-failure path also clears loading', stages.slice(-2), ['import_reading', null]);
+  eq('failed file reported', errors, ['broken.vcf', 'unreadable.vcf']);
+
+  const failureStages = [];
+  let shouldFail = true;
+  const failingImporter = V.createFileImporter({
+    setStage: stage => failureStages.push(stage),
+    waitForPaint: () => Promise.resolve(),
+    onReadError: () => {},
+    finish: () => { if (shouldFail) throw new Error('simulated rendering error'); }
+  });
+  let rejected = false;
+  try { await failingImporter([file('valid.vcf', vcf1)]); } catch (e) { rejected = true; }
+  ok('unexpected rendering failure propagated for UI notification', rejected);
+  eq('loader cleared even after rendering error', failureStages, ['import_reading', 'import_checking', null]);
+  shouldFail = false;
+  await failingImporter([file('retry.vcf', vcf1)]);
+  eq('next import can start after error', failureStages.slice(-3), ['import_reading', 'import_checking', null]);
+}
+
+const importTestTimeout = setTimeout(() => {
+  console.error('Import lifecycle tests timed out');
+  process.exit(1);
+}, 5000);
+testFileImportLifecycle().catch(error => {
+  ok('file import lifecycle completed', false, error.stack);
+}).finally(() => {
+  clearTimeout(importTestTimeout);
+  console.log('\n' + passed + ' godkända, ' + failed + ' misslyckade');
+  process.exit(failed ? 1 : 0);
+});

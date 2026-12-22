@@ -31,7 +31,7 @@ Allt körs fortfarande 100 % lokalt i besökarens webbläsare – sidan servar b
 ## Användning / Usage
 
 1. Öppna `vcf-rensare.html` i webbläsaren (dubbelklicka eller högerklicka → Öppna med).
-2. Dra in en eller flera `.vcf`-filer (t.ex. gamla exporter från telefonen).
+2. Dra in en eller flera `.vcf`-filer (t.ex. gamla exporter från telefonen). En laddningsindikator visas medan filerna läses in och dubblettförslag beräknas.
 3. Växla mellan flikarna:
    - **Kontakter** – sök, redigera, markera och flytta oönskade kontakter till papperskorgen.
    - **Föreslagna dubbletter** – grupperade förslag med säkerhetsnivå (Hög/Medel/Låg). Välj själv vilka kort som ska slås ihop och vilken som blir primär. Det finns även en knapp för att automatiskt slå ihop grupper med hög säkerhet och utan namnkonflikter.

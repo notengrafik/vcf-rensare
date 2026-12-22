@@ -93,9 +93,13 @@ eq('grupp-prefix epost', V.contactEmails(gc[0]), ['david@example.se']);
 
 console.log('== Normalisering ==');
 eq('telefon normalisering', V.normPhone('+46 70-123 45 67'), '46701234567');
-eq('telefon sista 9', V.phoneKey('+46701234567'), '701234567');
-eq('telefon samma key olika format', V.phoneKey('+46 70 123 45 67') === V.phoneKey('0701234567'), true);
-eq('telefon samma key 0046', V.phoneKey('00461701234567') === V.phoneKey('0701234567'), true);
+const swedishContext = V.buildPhoneMatchContext(['+46 70 123 45 67']);
+eq('telefon fullständigt nummer', V.phoneKey('+46701234567'), JSON.stringify(['+46701234567', '']));
+eq('telefon samma key olika format', V.phoneKey('+46 70 123 45 67', swedishContext), V.phoneKey('0701234567', swedishContext));
+eq('telefon samma key 0046', V.phoneKey('0046701234567', swedishContext), V.phoneKey('0701234567', swedishContext));
+ok('extra digit before former last-nine suffix no longer ignored',
+  V.phoneKey('00461701234567', swedishContext) !== V.phoneKey('0701234567', swedishContext));
+ok('utan internationell källa gissas inte landskod', V.phoneKey('0701234567') !== V.phoneKey('+46701234567'));
 eq('namn utan diakriter', V.normName('Åsa Öberg Éliz'), 'asa oberg eliz');
 eq('kort nummer ger ingen key', V.phoneKey('123'), '');
 
@@ -132,13 +136,12 @@ console.log('== Sammanslagning ==');
 const m = V.mergeContacts([a, a2]);
 const mPhones = V.contactPhones(m);
 const mEmails = V.contactEmails(m);
-eq('telefon från båda korten', mPhones.length, 2, mPhones.join(','));
-eq('båda telefonerna med', mPhones.indexOf('0701234567') !== -1 && mPhones.indexOf('+46 70 123 45 67') !== -1, true);
+eq('nationellt och internationellt nummer konsolideras', mPhones, ['+46 70 123 45 67']);
 eq('epost dedup', mEmails.length, 1);
 eq('epost normaliserad', mEmails[0], 'anna@example.se');
 eq('primärt namn behålls', V.contactName(m), 'Anna Andersson');
 eq('N syntetiseras från FN', V.getValues(m, 'N')[0], 'Andersson;Anna;;;');
-ok('inget dubblett-TEL', m.props.filter(p => p.name === 'TEL').length === 2);
+ok('inget dubblett-TEL', m.props.filter(p => p.name === 'TEL').length === 1);
 ok('ORG inte duplicerad', m.props.filter(p => p.name === 'ORG').length === 1);
 
 const cardsWithN = V.parseVCF([
@@ -269,10 +272,10 @@ eq('custom labels with differing names kept separately',
     V.getProps(labelResolved.contact, 'X-ABLABEL').find(label => label.group === p.group).value), ['Personal', 'Direct']);
 ok('different extensions not collapsed', V.contactPhones(labelResolved.contact).includes('tel:+4915123456789;ext=12') &&
   V.contactPhones(labelResolved.contact).includes('tel:+4915123456789;ext=34'));
-ok('national/international equivalence not assumed', V.contactPhones(labelResolved.contact).includes('015123456789'));
+ok('unambiguous matching national number consolidated', !V.contactPhones(labelResolved.contact).includes('015123456789'));
 eq('conflicting extra parameters kept separately', V.getProps(labelResolved.contact, 'TEL').filter(p => p.value === '555555555').map(p => p.params.PREF), [['1'], ['2']]);
 const consolidated = labelResolved.entries.find(e => e.prop.name === 'TEL' && e.prop.value === '+49 151 23456789');
-eq('both sources recorded in live consolidation', consolidated.contributors.length, 2);
+eq('all three contributing fields recorded in live consolidation', consolidated.contributors.length, 3);
 const omit = new Map([[consolidated.labelKey, new Set(['HOME', 'WORK'])]]);
 eq('labels can be individually omitted in final preview', findLabelProp(V.resolveInteractiveMerge(labelDraft, omit).contact,
   'TEL', '+49 151 23456789').params.TYPE, ['CELL', 'VOICE']);
@@ -304,6 +307,100 @@ const custom = editDraft.props[editDraft.props.length - 1];
 custom.value = 'New label';
 eq('new custom label exported with correct field', getLabel(V.parseVCF(V.serializeVCF([{props: V.editDraftProps(editDraft)}]))[0], editDraft.props[newLabelIndex].group), 'New label');
 eq('normal editor does not mutate imported cards before saving', JSON.stringify([labelA, labelB]), labelSnapshot);
+
+console.log('== Country-specific phone matching ==');
+const phoneCards = (numbers, name = 'Phone Contact') => numbers.map((number, i) =>
+  V.parseVCF(['BEGIN:VCARD', 'VERSION:3.0', 'FN:' + name,
+    'TEL;TYPE=' + (i === 0 ? 'HOME' : 'WORK') + ':' + number, 'END:VCARD'].join('\r\n'), 'phone-' + i + '.vcf')[0]);
+const matchCases = [
+  ['Germany, trunk 0 (short example missed by former last-nine heuristic)', '0123 45678', '+49 123 45678'],
+  ['Germany, 00 international notation', '0123 45678', '0049 123 45678'],
+  ['Sweden, trunk 0', '070 123 45 67', '+46 70 123 45 67'],
+  ['United Kingdom, trunk 0', '020 7946 0958', '+44 20 7946 0958'],
+  ['Italy, leading zero is part of national significant number', '06 12345678', '+39 06 12345678'],
+  ['Hungary, trunk 06', '06 1 5551234', '+36 1 5551234'],
+  ['Russia, trunk 8', '8 915 1234567', '+7 915 1234567'],
+  ['Kazakhstan, shared calling code 7', '8 701 1234567', '+7 701 1234567'],
+  ['Lithuania, current trunk 0', '0 61234567', '+370 61234567'],
+  ['Lithuania, legacy trunk 8', '8 61234567', '+370 61234567'],
+  ['Belarus, alternate trunk 0', '0 29 1234567', '+375 29 1234567'],
+  ['Belarus, trunk 8', '8 29 1234567', '+375 29 1234567'],
+  ['Belarus, alternate trunk 80', '80 29 1234567', '+375 29 1234567'],
+  ['NANP, no prefix', '212 555 0123', '+1 212 555 0123'],
+  ['NANP, optional trunk 1', '1 (212) 555-0123', '+1 212 555 0123'],
+  ['Spain, no national trunk', '612345678', '+34 612345678'],
+  ['Poland, no national trunk', '512345678', '+48 512345678'],
+  ['Australia, trunk 0', '(02) 12345678', '+61 2 12345678'],
+  ['Japan, trunk 0', '03 12345678', '+81 3 12345678'],
+  ['South Africa, trunk 0', '011 1234567', '+27 11 1234567'],
+  ['Same extension, unchanged', 'tel:012345678;ext=34', 'tel:+4912345678;ext=34'],
+];
+for (const [description, national, international] of matchCases) {
+  const sources = phoneCards([national, international]);
+  const snapshot = JSON.stringify(sources);
+  const mergedPhone = V.mergeContacts(sources);
+  eq(description + ': consolidate into international representation', V.getValues(mergedPhone, 'TEL'), [international]);
+  eq(description + ': combine TYPE labels', V.getProps(mergedPhone, 'TEL')[0].params.TYPE, ['HOME', 'WORK']);
+  eq(description + ': original sources unchanged', JSON.stringify(sources), snapshot);
+  ok(description + ': standalone duplicate score', V.pairScore(V.contactKey(sources[0]), V.contactKey(sources[1])).reasons.includes(V.t('reason_phone')));
+  eq(description + ': duplicate group', V.findDuplicateGroups(sources).length, 1);
+}
+const noMatchCases = [
+  ['Italy, do not drop significant zero', '612345678', '+39 06 12345678'],
+  ['Italy, do not add a zero', '0612345678', '+39 612345678'],
+  ['Hungary, wrong trunk prefix', '0 1 5551234', '+36 1 5551234'],
+  ['Russia, wrong trunk prefix', '0 915 1234567', '+7 915 1234567'],
+  ['Germany, missing trunk/area context', '12345678', '+49 12345678'],
+  ['Suffix alone is not a match', '019912345678', '+49 12345678'],
+  ['Different explicit calling codes remain distinct', '+49 123456789', '+44 123456789'],
+  ['Different extensions remain distinct', 'tel:012345678;ext=34', 'tel:+4912345678;ext=35'],
+  ['Extension not silently removed', '012345678', 'tel:+4912345678;ext=34'],
+  ['Non-geographical code does not imply a domestic form', '12345678', '+800 12345678'],
+  ['Unknown calling code does not imply a domestic form', '012345678', '+999 12345678'],
+  ['Complex tel URI requires explicit context', 'tel:012345678;phone-context=example.org', 'tel:+4912345678'],
+  ['Short service code not inferred', '0112', '+49112'],
+  ['No international anchor, differently prefixed national numbers', '012345678', '812345678'],
+];
+for (const [description, first, second] of noMatchCases) {
+  const sources = phoneCards([first, second]);
+  eq(description + ': keep both original values', V.getValues(V.mergeContacts(sources), 'TEL'), [first, second]);
+  ok(description + ': no exact duplicate phone score', !V.pairScore(V.contactKey(sources[0]), V.contactKey(sources[1])).reasons.includes(V.t('reason_phone')));
+  eq(description + ': no suggestion on name and number alone', V.findDuplicateGroups(sources).length, 0);
+}
+const ambiguous = phoneCards(['0123456789', '+49123456789', '+44123456789']);
+eq('ambiguous national number stays distinct from both international numbers',
+  V.getValues(V.mergeContacts(ambiguous), 'TEL'), ['0123456789', '+49123456789', '+44123456789']);
+eq('global search refuses ambiguous phone edges even though each pair separately matches',
+  V.findDuplicateGroups(ambiguous).length, 0);
+ok('pair alone has a valid country-aware match', V.pairScore(V.contactKey(ambiguous[0]), V.contactKey(ambiguous[1])).reasons.includes(V.t('reason_phone')));
+const ambiguityDraft = V.createMergeDraft(ambiguous);
+ambiguityDraft[2].props.find(p => p.name === 'TEL').included = false;
+eq('unchecking the conflicting international field resolves ambiguity',
+  V.getValues(V.resolveInteractiveMerge(ambiguityDraft).contact, 'TEL'), ['+49123456789']);
+eq('trashed international contact does not create ambiguity for suggestions',
+  V.findDuplicateGroups([ambiguous[0], ambiguous[1], Object.assign({}, ambiguous[2], {trashed:true})]).length, 1);
+const sameAnchor = phoneCards(['012345678', '+49 12345678', '0049 12345678']);
+eq('multiple spellings of a single international anchor are not ambiguous',
+  V.getValues(V.mergeContacts(sameAnchor), 'TEL'), ['+49 12345678']);
+eq('all contributing labels visible in preview',
+  V.getProps(V.resolveInteractiveMerge(V.createMergeDraft(sameAnchor)).contact, 'TEL')[0].params.TYPE, ['HOME', 'WORK']);
+const conflictingParams = [labeledCard(['TEL;TYPE=HOME;PREF=1:012345678']),
+  labeledCard(['TEL;TYPE=WORK;PREF=2:+4912345678'])];
+eq('different parameters prevent consolidation and no standalone national rewrite',
+  V.getValues(V.mergeContacts(conflictingParams), 'TEL'), ['012345678', '+4912345678']);
+const countryCustomLabels = [labeledCard(['item1.TEL;TYPE=HOME:012345678', 'item1.X-ABLABEL:Emergency']),
+  labeledCard(['item2.TEL;TYPE=WORK:+4912345678', 'item2.X-ABLABEL:Reception'])];
+eq('different custom label associations remain separate',
+  V.getValues(V.mergeContacts(countryCustomLabels), 'TEL'), ['012345678', '+4912345678']);
+const countryGroups = [labeledCard(['item1.TEL;TYPE=HOME:012345678', 'item1.X-ABLABEL:Emergency']),
+  labeledCard(['TEL;TYPE=WORK:+4912345678'])];
+const groupedCountry = V.resolveInteractiveMerge(V.createMergeDraft(countryGroups)).contact;
+eq('unambiguous country variant and custom group consolidate',
+  V.getValues(groupedCountry, 'TEL'), ['+4912345678']);
+eq('custom label remains attached to international result',
+  getLabel(groupedCountry, V.getProps(groupedCountry, 'TEL')[0].group), 'Emergency');
+eq('country-aware result and labels survive vCard export and re-import',
+  V.getProps(V.parseVCF(V.serializeVCF([groupedCountry]))[0], 'TEL')[0].params.TYPE, ['HOME', 'WORK']);
 
 console.log('== Photo handling ==');
 // Two distinct, valid 1x1 PNG files (embedded fixtures, no network).
@@ -375,7 +472,7 @@ ok('CRLF-radbrytningar', out.indexOf('\r\n') !== -1);
 const reparsed = V.parseVCF(out);
 eq('roundtrip: antal kontakter', reparsed.length, 2);
 eq('roundtrip: namn', V.contactName(reparsed[0]), 'Anna Andersson');
-eq('roundtrip: telefoner', V.contactPhones(reparsed[0]).length, 2);
+eq('roundtrip: telefoner', V.contactPhones(reparsed[0]).length, 1);
 eq('roundtrip: syntetiserat N', V.getValues(reparsed[0], 'N')[0], 'Andersson;Anna;;;');
 
 console.log('== Serialisering: strukturerade fält, vikning, specialtecken ==');

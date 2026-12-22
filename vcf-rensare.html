@@ -649,10 +649,99 @@ function normPhone(s) {
   else if (d.indexOf('00') === 0) d = d.slice(2);
   return d;
 }
-function phoneKey(s) {
-  const d = normPhone(s);
-  if (d.length < 7) return '';
-  return d.slice(-9);
+// Country-code / national-prefix facts extracted from libphonenumber's
+// PhoneNumberMetadata.xml, revision 48eba20d8b96f304d59d0a0f268949cb68b1103f.
+// Copyright (C) 2009 The Libphonenumber Authors, Apache-2.0.
+// The complete third-party license is included at the end of this HTML file.
+// Regenerate with scripts/update-dialing-prefixes.py. No code or metadata is
+// fetched at runtime.
+const NATIONAL_DIALING_PREFIXES = new Map([
+  [[""], "30 34 39 45 47 48 52 56 65 216 220 221 222 223 224 225 226 227 228 229 230 235 236 237 238 " +
+    "239 240 241 242 244 245 246 247 248 253 257 258 266 267 268 269 290 297 298 299 350 351 " +
+    "352 354 356 357 371 372 376 378 420 500 501 502 503 504 505 506 507 509 592 597 599 670 " +
+    "672 673 674 675 676 677 678 679 680 681 682 683 685 687 688 689 690 691 852 853 960 965 " +
+    "968 973 974 975 992 998"],
+  [["", "1"], "1"],
+  [["0"], "20 27 31 32 33 40 41 43 44 46 49 51 53 54 55 57 58 60 61 62 63 64 66 81 82 84 86 90 91 92 " +
+    "93 94 95 98 211 212 213 218 231 232 233 234 243 249 250 251 252 254 255 256 260 261 262 " +
+    "263 264 265 291 353 355 358 359 373 374 377 380 381 382 383 385 386 387 389 421 423 508 " +
+    "590 591 593 594 595 596 598 686 850 855 856 880 886 961 962 963 964 966 967 970 971 972 " +
+    "976 977 994 995 996"],
+  [["0", "8"], "370"],
+  [["0", "8", "80"], "375"],
+  [["06"], "36"],
+  [["1"], "692"],
+  [["8"], "7 993"],
+].flatMap(([prefixes, codes]) => codes.split(' ').map(code => [code, prefixes])));
+
+// For matching, preserve the complete number and an explicit extension.
+// Complex tel: URIs (e.g. with phone-context or isub) are not interpreted.
+function parsedPhone(value) {
+  const input = value.trim();
+  const uri = input.match(/^tel:([^;]+)(?:;ext=(\d+))?$/i);
+  const number = uri ? uri[1] : input;
+  if (!/^(?:\+|00)?[0-9 ().-]+$/.test(number) || !/\d/.test(number)) return null;
+  let compact = number.replace(/[ ().-]/g, '');
+  if (number.startsWith('00')) compact = '+' + compact.slice(2);
+  if (!/^\+?\d+$/.test(compact)) return null;
+  return { number: compact, extension: uri && uri[2] || '' };
+}
+
+function domesticForms(international) {
+  // E.164 calling codes are one to three digits. Do not infer a domestic
+  // form for unknown/non-geographical codes or malformed/short numbers.
+  if (!/^\+\d{5,15}$/.test(international)) return [];
+  for (let length = 1; length <= 3; length++) {
+    const code = international.slice(1, length + 1);
+    const prefixes = NATIONAL_DIALING_PREFIXES.get(code);
+    if (!prefixes) continue;
+    const national = international.slice(length + 1);
+    return national.length >= 4 ? prefixes.map(prefix => prefix + national) : [];
+  }
+  return [];
+}
+
+function domesticKey(number, extension) {
+  return JSON.stringify([number, extension]);
+}
+
+// All candidates must come from explicit +/00 international values in the
+// relevant set of cards. An ambiguous national value stays national; it
+// cannot bridge multiple distinct international numbers during consolidation.
+function buildPhoneMatchContext(values) {
+  const context = new Map();
+  values.forEach(value => {
+    const parsed = parsedPhone(value);
+    if (!parsed || !parsed.number.startsWith('+')) return;
+    domesticForms(parsed.number).forEach(national => {
+      // 00 is already interpreted as an explicit international prefix.
+      if (national.startsWith('00')) return;
+      const key = domesticKey(national, parsed.extension);
+      if (!context.has(key)) context.set(key, new Set());
+      context.get(key).add(parsed.number);
+    });
+  });
+  return context;
+}
+
+function matchedPhone(parsed, context) {
+  if (!parsed.number.startsWith('+') && context) {
+    const matches = context.get(domesticKey(parsed.number, parsed.extension));
+    if (matches && matches.size === 1) return matches.values().next().value;
+  }
+  return parsed.number;
+}
+
+function phoneKey(s, context) {
+  const parsed = parsedPhone(s);
+  if (!parsed) return '';
+  const number = matchedPhone(parsed, context);
+  if (number.replace(/^\+/, '').length < 7) return '';
+  return domesticKey(number, parsed.extension);
+}
+
+function phoneKeys(values, context) {
+  return new Set(values.map(value => phoneKey(value, context)).filter(Boolean));
 }
 
 function levenshtein(a, b) {
@@ -679,11 +768,14 @@ function nameSimilarity(a, b) {
   return 1 - d / Math.max(a.length, b.length);
 }
 
-function contactKey(c) {
+function contactKey(c, context) {
+  const phoneValues = contactPhones(c);
   return {
     name: normName(contactName(c)),
     emails: new Set(contactEmails(c)),
-    phones: new Set(contactPhones(c).map(phoneKey).filter(Boolean)),
+    phones: phoneKeys(phoneValues, context),
+    phoneValues,
+    phoneContext: context || null,
     org: normName(contactOrg(c))
   };
 }
@@ -692,7 +784,14 @@ function pairScore(a, b) {
   let score = 0;
   const reasons = [];
   const emailHit = [...a.emails].some(e => b.emails.has(e));
-  const phoneHit = [...a.phones].some(p => b.phones.has(p));
+  // The full duplicate search passes one shared context, so a phone that
+  // could belong to two countries anywhere in the active set cannot create
+  // an automatic phone match. Standalone pairScore callers get pair context.
+  const context = a.phoneContext && a.phoneContext === b.phoneContext ? a.phoneContext :
+    buildPhoneMatchContext((a.phoneValues || []).concat(b.phoneValues || []));
+  const aPhones = a.phoneContext === context || !a.phoneValues ? a.phones : phoneKeys(a.phoneValues, context);
+  const bPhones = b.phoneContext === context || !b.phoneValues ? b.phones : phoneKeys(b.phoneValues, context);
+  const phoneHit = [...aPhones].some(p => bPhones.has(p));
   if (emailHit) { score += 3; reasons.push(t('reason_email')); }
   if (phoneHit) { score += 3; reasons.push(t('reason_phone')); }
   if (a.name && a.name === b.name) { score += 2; reasons.push(t('reason_name_exact')); }
@@ -715,7 +814,8 @@ let groupSeq = 0;
 
 function findDuplicateGroups(contacts) {
   const items = contacts.filter(c => !c.trashed);
-  const keys = items.map(contactKey);
+  const context = buildPhoneMatchContext(items.flatMap(contactPhones));
+  const keys = items.map(c => contactKey(c, context));
   const parent = items.map((_, i) => i);
   const find = i => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
   for (let i = 0; i < items.length; i++) {
@@ -850,21 +950,12 @@ function addCustomLabel(card, propIndex) {
   return true;
 }
 
-// Consolidation is intentionally stricter than duplicate-contact detection.
-// Never compare suffixes or guess a country code; extensions and URI parameters
-// must match exactly. Keep the primary card's spelling/format in the output.
-function labeledValueKey(p) {
+// Apply the same full-number rules as duplicate detection, with a context
+// limited to the currently included properties of the cards being merged.
+function labeledValueKey(p, context) {
   if (p.name === 'TEL') {
-    const value = p.value.trim();
-    // A simple tel URI can share the key of a plain number. Keep extensions
-    // separate and leave more complex URI parameters entirely untouched.
-    const uri = value.match(/^tel:([^;]+)(?:;ext=(\d+))?$/i);
-    const number = uri ? uri[1] : value;
-    if (/^(?:\+|00)?[0-9 ().-]+$/.test(number) && /\d/.test(number)) {
-      const compact = number.replace(/[ ().-]/g, '');
-      return ['phone', number.startsWith('00') ? '+' + compact.slice(2) : compact, uri && uri[2] || ''];
-    }
-    return ['raw', p.value];
+    const parsed = parsedPhone(p.value);
+    return parsed ? ['phone', matchedPhone(parsed, context), parsed.extension] : ['raw', p.value];
   }
   if (p.name === 'EMAIL') return ['email', p.value.trim().toLowerCase()];
   return ['address', splitUnescaped(p.value, ';').map(unescapeText)];
@@ -896,6 +987,7 @@ function consolidateLabeledEntries(entries, statuses, omittedTypes) {
     if (!byGroup.has(e.prop.group)) byGroup.set(e.prop.group, []);
     byGroup.get(e.prop.group).push(e);
   });
+  const context = buildPhoneMatchContext(entries.filter(e => e.prop.name === 'TEL').map(e => e.prop.value));
   const buckets = new Map();
   entries.forEach(e => {
     const p = e.prop;
@@ -906,7 +998,7 @@ function consolidateLabeledEntries(entries, statuses, omittedTypes) {
     const companions = members.filter(m => m !== e);
     const companionKey = companions.length ? JSON.stringify(companions.map(m =>
       exactPropSig(Object.assign({}, m.prop, { group: null }))).sort()) : '';
-    const key = JSON.stringify([p.name, labeledValueKey(p), nonTypeParams(p)]);
+    const key = JSON.stringify([p.name, labeledValueKey(p, context), nonTypeParams(p)]);
     if (!buckets.has(key)) buckets.set(key, []);
     buckets.get(key).push({ entry: e, companions, companionKey });
   });
@@ -936,6 +1028,16 @@ function consolidateLabeledEntries(entries, statuses, omittedTypes) {
         removed.add(e);
         if (c !== owner) c.companions.forEach(m => { removed.add(m); mark(m, 'merge_duplicate'); });
       });
+      // Only prefer an international spelling when it actually contributes
+      // to this consolidated field. Separate label/parameter partitions and
+      // unmatched national numbers must not be rewritten.
+      if (old.prop.name === 'TEL') {
+        const explicit = partition.find(c => {
+          const parsed = parsedPhone(c.entry.prop.value);
+          return parsed && parsed.number.startsWith('+');
+        });
+        if (explicit) old.prop.value = explicit.entry.prop.value;
+      }
       old.types = uniqueTypes(old.prop.params.TYPE || []);
       old.labelKey = old.contributors.map(c => c.cardIndex + ':' + c.propIndex).join('|');
       const excluded = omittedTypes && omittedTypes.get(old.labelKey);
@@ -1246,7 +1348,7 @@ const api = {
   photoInfo, photoThumbnailSource, hasNameConflict, canAutoMergeGroup,
   multiplePhotoContacts, csvOmitsLabelsOrPhotos,
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
-  normPhone, phoneKey, normName, normEmail, stripDiacritics, unescapeText, escapeText,
+  normPhone, phoneKey, buildPhoneMatchContext, normName, normEmail, stripDiacritics, unescapeText, escapeText,
   getValues, getProps, pairScore, contactKey, t, I18N,
   setLang: function (l) { LANG = (l === 'en' || l === 'sv') ? l : 'sv'; },
   getLang: function () { return LANG; }
@@ -2017,4 +2119,186 @@ initUI();
 })();
 </script>
 </body>
+<!-- Third-party dialing-prefix data: Copyright (C) 2009 The Libphonenumber Authors.
+     Source: https://github.com/google/libphonenumber/blob/48eba20d8b96f304d59d0a0f268949cb68b1103f/resources/PhoneNumberMetadata.xml
+     The table is a modified, compact extraction of the upstream metadata.
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+-->
 </html>

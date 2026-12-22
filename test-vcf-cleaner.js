@@ -191,14 +191,14 @@ const field = (card, name, value) => draft[card].props.find(p => p.name === name
 let preview = V.resolveInteractiveMerge(draft);
 eq('primary FN shown initially', V.getValues(preview.contact, 'FN'), ['Old Name']);
 eq('primary N shown initially', V.getValues(preview.contact, 'N'), ['Name;Old;;;']);
-eq('alternate names explicitly marked', preview.statuses[1][draft[1].props.indexOf(field(1, 'FN'))], 'merge_other_singleton');
+eq('alternate names explicitly marked', preview.statuses[1][draft[1].props.indexOf(field(1, 'FN'))], 'merge_excluded');
 eq('exact duplicate custom field deduplicated', V.getValues(preview.contact, 'X-CUSTOM'), ['shared']);
 eq('distinct binary values kept', V.getValues(preview.contact, 'PHOTO'), ['YWJj', 'ZGVm']);
 eq('distinct case-sensitive values kept', V.getValues(preview.contact, 'NOTE'), ['Case Matters', 'case matters']);
 eq('primary UID selected', V.getValues(preview.contact, 'UID'), ['old-id']);
 eq('metadata omission visible', preview.statuses[0][draft[0].props.indexOf(field(0, 'REV'))], 'merge_export_skip');
-field(0, 'FN').included = false;
-field(0, 'N').included = false;
+V.setMergeFieldIncluded(draft, 0, draft[0].props.indexOf(field(0, 'FN')), false);
+V.setMergeFieldIncluded(draft, 0, draft[0].props.indexOf(field(0, 'N')), false);
 field(0, 'UID').included = false;
 field(0, 'TEL', '111111111').included = false;
 field(0, 'EMAIL').included = false;
@@ -236,8 +236,62 @@ field(1, 'FN').included = false;
 ok('merge prevented with no valid name', !V.resolveInteractiveMerge(draft).valid);
 const noNames = V.createMergeDraft([V.parseVCF('BEGIN:VCARD\r\nTEL:123456789\r\nEND:VCARD')[0], interactiveA]);
 ok('missing FN and N can be entered', noNames[0].props.some(p => p.name === 'FN') && noNames[0].props.some(p => p.name === 'N'));
-noNames[0].props.find(p => p.name === 'FN').value = 'New contact';
+const newNameIndex = noNames[0].props.findIndex(p => p.name === 'FN');
+noNames[0].props[newNameIndex].value = 'New contact';
+V.synchronizeMergeSelection(noNames, 0, newNameIndex);
 eq('newly entered name selected', V.contactName(V.resolveInteractiveMerge(noNames).contact), 'New contact');
+
+console.log('== Aligned comparison and linked choices ==');
+const compareCard = fields => V.parseVCF(['BEGIN:VCARD', 'VERSION:3.0', ...fields, 'END:VCARD'].join('\r\n'))[0];
+const alignedA = compareCard(['FN:Old Name', 'FN:Old Name', 'FN:Old Name', 'N:Name;Old;;;',
+  'TEL;TYPE=HOME:111111111', 'TEL;TYPE=CELL:222222222', 'EMAIL:a@example.org',
+  'item1.TEL:555555555', 'item1.X-ABLABEL:Private', 'NOTE:Same note']);
+const alignedB = compareCard(['FN:New Name', 'N:Name;New;;;', 'TEL;TYPE=CELL:222222222',
+  'TEL;TYPE=WORK:111111111', 'item7.TEL:555555555', 'item7.X-ABLABEL:Private', 'NOTE:Same note']);
+const alignedC = compareCard(['FN:New Name', 'N:Name;New;;;', 'TEL;TYPE=CELL:222222222',
+  'item1.TEL:555555555', 'item1.X-ABLABEL:Work', 'NOTE:Same note']);
+const aligned = V.createMergeDraft([alignedA, alignedB, alignedC]);
+const index = (i, name, value) => aligned[i].props.findIndex(p => p.name === name && p.value === value);
+const chosen = (i, name, value) => aligned[i].props[index(i, name, value)].included;
+eq('majority counts cards, not repeated properties in one card', V.getValues(V.resolveInteractiveMerge(aligned).contact, 'FN'), ['New Name']);
+eq('majority also selects structured name', V.getValues(V.resolveInteractiveMerge(aligned).contact, 'N'), ['Name;New;;;']);
+ok('both identical majority names checked; old name greyed out', !chosen(0, 'FN', 'Old Name') && chosen(1, 'FN', 'New Name') && chosen(2, 'FN', 'New Name'));
+const sameNameStatus = V.resolveInteractiveMerge(aligned).statuses[2][index(2, 'FN', 'New Name')];
+eq('checked identical name counts as retained information', sameNameStatus, 'merge_duplicate');
+eq('quick merge retains primary-name policy', V.getValues(V.mergeContacts([alignedA, alignedB, alignedC]), 'FN'), ['Old Name']);
+const rows = V.buildMergeRows(aligned);
+ok('row includes differing and matching names together', rows.some(r => r.name === 'N' && r.indices.every(i => i !== null)));
+const cellRow = rows.find(r => r.name === 'TEL' && r.indices[0] === index(0, 'TEL', '222222222'));
+eq('common phone aligned despite input order', cellRow.indices, [0,1,2].map(i => index(i, 'TEL', '222222222')));
+eq('same phone with different TYPE aligned for comparison',
+  rows.find(r => r.name === 'TEL' && r.indices[0] === index(0, 'TEL', '111111111')).indices.slice(0, 2),
+  [index(0, 'TEL', '111111111'), index(1, 'TEL', '111111111')]);
+ok('every visible property appears once',
+  aligned.every((c, i) => rows.filter(r => r.indices[i] !== null).length === c.props.filter(p => !['VERSION','REV','PRODID'].includes(p.name)).length));
+V.setMergeFieldIncluded(aligned, 1, index(1, 'TEL', '222222222'), false);
+ok('identical phone deselection linked in all cards', [0,1,2].every(i => !chosen(i, 'TEL', '222222222')));
+V.setMergeFieldIncluded(aligned, 2, index(2, 'TEL', '222222222'), true);
+ok('identical phone reselection linked in all cards', [0,1,2].every(i => chosen(i, 'TEL', '222222222')));
+V.setMergeFieldIncluded(aligned, 0, index(0, 'TEL', '111111111'), false);
+ok('different TYPE labels remain independently selectable', chosen(1, 'TEL', '111111111'));
+V.setMergeFieldIncluded(aligned, 0, index(0, 'TEL', '555555555'), false);
+ok('identical groups link regardless of local group identifier', !chosen(1, 'TEL', '555555555'));
+ok('different custom group label remains independent', chosen(2, 'TEL', '555555555'));
+V.setMergeFieldIncluded(aligned, 1, index(1, 'FN', 'New Name'), false);
+ok('rejected name deselected in every copy; next candidate selected', !chosen(1, 'FN', 'New Name') && !chosen(2, 'FN', 'New Name') && chosen(0, 'FN', 'Old Name'));
+V.setMergeFieldIncluded(aligned, 2, index(2, 'FN', 'New Name'), true);
+ok('choosing alternate name replaces previous selection', !chosen(0, 'FN', 'Old Name') && chosen(1, 'FN', 'New Name') && chosen(2, 'FN', 'New Name'));
+const editedName = index(2, 'FN', 'New Name');
+aligned[2].props[editedName].value = 'Corrected';
+V.synchronizeMergeSelection(aligned, 2, editedName);
+eq('editing a name explicitly selects corrected name only', V.getValues(V.resolveInteractiveMerge(aligned).contact, 'FN'), ['Corrected']);
+ok('editing one matching name does not change others', aligned[1].props[index(1, 'FN', 'New Name')].value === 'New Name');
+V.setMergeFieldIncluded(aligned, 1, index(1, 'NOTE', 'Same note'), false);
+eq('linked note is completely omitted', V.getValues(V.resolveInteractiveMerge(aligned).contact, 'NOTE'), []);
+V.setMergeFieldIncluded(aligned, 0, index(0, 'NOTE', 'Same note'), true);
+eq('linked note is retained once', V.getValues(V.resolveInteractiveMerge(aligned).contact, 'NOTE'), ['Same note']);
+const tied = V.createMergeDraft([alignedA, alignedB]);
+eq('ties use primary card', V.getValues(V.resolveInteractiveMerge(tied).contact, 'N'), ['Name;Old;;;']);
 
 console.log('== Label consolidation and non-destructive editing ==');
 const labeledCard = (lines, source) => V.parseVCF(['BEGIN:VCARD', 'VERSION:3.0', 'FN:Same Contact', ...lines, 'END:VCARD'].join('\r\n'), source)[0];

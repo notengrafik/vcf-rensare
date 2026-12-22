@@ -285,6 +285,7 @@ const I18N = {
     toast_vcf_photos: 'VCF nedladdad – {0} kontakter. {1} har flera foton; vissa adressböcker använder bara det första.',
     toast_csv_limited: 'CSV nedladdad – {0} kontakter. Etiketter och foton ingår inte; använd VCF för att behålla dem.',
     merge_empty: 'Tomt värde',
+    merge_empty_html: 'Tom HTML-anteckning – utelämnas',
     merge_binary: 'Binärt fält ({0} tecken) – kan behållas eller utelämnas',
     merge_commit: 'Slå ihop kontakter',
     merge_originals: 'Alla ursprungliga kort flyttas oförändrade till papperskorgen. Ett nytt kort skapas.',
@@ -416,6 +417,7 @@ const I18N = {
     toast_vcf_photos: 'VCF downloaded – {0} contacts. {1} have multiple photos; some address books use only the first.',
     toast_csv_limited: 'CSV downloaded – {0} contacts. Labels and photos are not included; use VCF to retain them.',
     merge_empty: 'Empty value',
+    merge_empty_html: 'Empty HTML note – omitted',
     merge_binary: 'Binary field ({0} characters) – keep or omit',
     merge_commit: 'Merge contacts',
     merge_originals: 'All original cards are moved to Trash unchanged. A new card is created.',
@@ -913,7 +915,7 @@ function orderProps(props) {
 // The interactive editor works on private copies, never the originals.
 function createMergeDraft(list, interactive = true) {
   const draft = list.map(c => {
-    const props = orderProps(c.props).map(p => Object.assign(cloneProp(p), { included: true }));
+    const props = orderProps(c.props).map(p => Object.assign(cloneProp(p), { included: !isEmptyHTMLNote(p) }));
     // Make it possible to supply missing names without altering the input card.
     for (const name of ['FN', 'N']) {
       if (!props.some(p => p.name === name)) {
@@ -1032,6 +1034,30 @@ function buildMergeRows(draft) {
     }
   }
   return rows;
+}
+
+// Compatibility rule for exporters that explicitly mark a note as HTML.
+// Never parse/render imported markup in the browser or fetch its resources.
+// Only recognize a narrow set of visually empty wrappers; unfamiliar markup,
+// links, images and other potentially meaningful content remain intact.
+function isEmptyHTMLNote(p) {
+  if (p.binary || !['NOTE', 'X-ALT-NOTE'].includes(p.name)) return false;
+  const formats = (p.params.FMTTYPE || []).concat(p.params.MEDIATYPE || []);
+  if (!formats.length || !formats.every(v => /^text\/html$/i.test(v.trim()))) return false;
+  const uncommented = p.value.replace(/<!--[\s\S]*?-->/g, '');
+  if (/\burl\s*\(|\bcontent\s*:/i.test(p.value)) return false;
+  const text = uncommented
+    .replace(/<head\b(?:[^<>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/head\s*>/gi, '')
+    .replace(/<style\b(?:[^<>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/style\s*>/gi, '')
+    .replace(/<!doctype\s+html\s*>/gi, '');
+  // Do not discard wrappers referring to media, background images, or CSS
+  // generated content; even without visible text there may be information.
+  if (/\b(?:src|href|background)\s*=|\burl\s*\(|\bcontent\s*:/i.test(text)) return false;
+  const remainder = text.replace(/<\/?(?:html|body|div|p|span|font|br|b|strong|i|em|u|s|small|big|center|o:p)(?=\s|\/?>)(?:[^<>"']|"[^"]*"|'[^']*')*>/gi, '')
+    .replace(/&(?:nbsp|ensp|emsp|thinsp|zwnj|zwj|ZeroWidthSpace);/gi, ' ')
+    .replace(/&#(?:0*(?:9|10|13|32|160|8203|65279)|x0*(?:9|a|d|20|a0|200b|feff));/gi, ' ')
+    .replace(/[\s\u200b\ufeff]/g, '');
+  return remainder === '';
 }
 
 function nonemptyMergeProp(p) {
@@ -1283,7 +1309,7 @@ function preferPhoto(entries, key) {
 }
 
 function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey) {
-  const statuses = draft.map(c => c.props.map(() => 'merge_excluded'));
+  const statuses = draft.map(c => c.props.map(p => !p.included && isEmptyHTMLNote(p) ? 'merge_empty_html' : 'merge_excluded'));
   let entries = [];
   const seen = new Set();
   const singletons = new Map();
@@ -1475,7 +1501,7 @@ function csvOmitsLabelsOrPhotos(contacts) {
 
 const api = {
   parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts,
-  createMergeDraft, resolveInteractiveMerge, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, createEditDraft, editDraftProps, addCustomLabel,
+  createMergeDraft, resolveInteractiveMerge, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, createEditDraft, editDraftProps, addCustomLabel,
   photoInfo, photoThumbnailSource, hasNameConflict, canAutoMergeGroup,
   multiplePhotoContacts, csvOmitsLabelsOrPhotos,
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,

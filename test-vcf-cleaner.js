@@ -518,6 +518,41 @@ ok('CSV limitation notice when labels or photos exist', V.csvOmitsLabelsOrPhotos
 ok('no CSV limitations notice for technical metadata alone', !V.csvOmitsLabelsOrPhotos([technical]));
 ok('no CSV notice for trashed cards', !V.csvOmitsLabelsOrPhotos([Object.assign({}, imageA, {trashed:true})]));
 
+console.log('== Explicit HTML notes ==');
+const exchangeBlank = '<html>\n<head>\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8">\n' +
+  '<meta name="Generator" content="Microsoft Exchange Server">\n<!-- converted from rtf -->\n' +
+  '<style><!-- .EmailQuote { margin-left: 1pt; padding-left: 4pt; border-left: #800000 2px solid; } --></style>\n' +
+  '</head><body><font face="Calibri" size="2"><span style="font-size:11pt;"><div>&nbsp;</div>' +
+  '<div>&nbsp;</div></span></font></body></html>';
+const htmlCard = compareCard(['FN:HTML Example', 'X-ALT-NOTE;FMTTYPE=text/html:' + V.escapeText(exchangeBlank),
+  'X-ALT-NOTE;FMTTYPE=text/html:<div>Important note</div>', 'NOTE:<div>&nbsp;</div>',
+  'X-UNKNOWN;FMTTYPE=text/html:<div>&nbsp;</div>']);
+const draftHTML = V.createMergeDraft([htmlCard, htmlCard]);
+const blankHTMLIndex = draftHTML[0].props.findIndex(p => p.name === 'X-ALT-NOTE' && p.value === exchangeBlank);
+ok('Exchange boilerplate recognized as blank HTML', V.isEmptyHTMLNote(draftHTML[0].props[blankHTMLIndex]));
+ok('blank note is initially unchecked in every card', draftHTML.every(c => !c.props[blankHTMLIndex].included));
+eq('empty note has concise omission status', V.resolveInteractiveMerge(draftHTML).statuses[0][blankHTMLIndex], 'merge_empty_html');
+eq('meaningful HTML notes retained in quick merge', V.getValues(V.mergeContacts([htmlCard, htmlCard]), 'X-ALT-NOTE'), ['<div>Important note</div>']);
+eq('meaningful HTML notes retained in interactive merge', V.getValues(V.resolveInteractiveMerge(draftHTML).contact, 'X-ALT-NOTE'), ['<div>Important note</div>']);
+eq('non-HTML-marked notes preserved', V.getValues(V.resolveInteractiveMerge(draftHTML).contact, 'NOTE'), ['<div>&nbsp;</div>']);
+eq('unrecognized extensions preserved', V.getValues(V.resolveInteractiveMerge(draftHTML).contact, 'X-UNKNOWN'), ['<div>&nbsp;</div>']);
+V.setMergeFieldIncluded(draftHTML, 0, blankHTMLIndex, true);
+ok('user can override omission of blank HTML in all matching cards', draftHTML.every(c => c.props[blankHTMLIndex].included));
+eq('blank note still present in merged output when explicitly checked',
+  V.getValues(V.resolveInteractiveMerge(draftHTML).contact, 'X-ALT-NOTE'), [exchangeBlank, '<div>Important note</div>']);
+eq('unmerged originals retain extension data', V.getValues(V.parseVCF(V.serializeVCF([htmlCard]))[0], 'X-ALT-NOTE'),
+  [exchangeBlank, '<div>Important note</div>']);
+for (const blank of ['<div>&#160;&#xA0; &nbsp;<br /></div>', '<HTML><BODY><P>\u00a0</P></BODY></HTML>', '<p title="attribute > here"></p>']) {
+  ok('empty HTML wrapper: ' + blank, V.isEmptyHTMLNote({name:'NOTE', params:{MEDIATYPE:['TEXT/HTML']}, value:blank}));
+}
+for (const meaningful of ['<img src="https://invalid/image.png">', '<a href="x">&nbsp;</a>', '<svg></svg>',
+  '<div style="background-image:url(image.png)"></div>', '<style>p:before{content: "A"}</style><p></p>', '<p>&amp;</p>', '<div>text</div>',
+  '<div', '<custom/>' ]) {
+  ok('uncertain or meaningful HTML preserved: ' + meaningful, !V.isEmptyHTMLNote({name:'X-ALT-NOTE', params:{FMTTYPE:['text/html']}, value:meaningful}));
+}
+ok('conflicting explicit format parameters preserved', !V.isEmptyHTMLNote({name:'NOTE', params:{FMTTYPE:['text/html'], MEDIATYPE:['text/plain']}, value:'<p></p>'}));
+ok('binary HTML extension preserved', !V.isEmptyHTMLNote({name:'NOTE', params:{FMTTYPE:['text/html']}, value:'', binary:true}));
+
 console.log('== Serialisering ==');
 const out = V.serializeVCF([m, b]);
 ok('innehåller BEGIN/END', out.indexOf('BEGIN:VCARD') !== -1 && out.indexOf('END:VCARD') !== -1);

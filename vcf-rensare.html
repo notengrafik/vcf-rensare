@@ -109,6 +109,12 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-label-options label { color: var(--ink); margin: 3px 0; }
 .merge-associated-label:not(:empty) { margin: 4px 0; font-weight: 600; }
 .merge-add-label { margin: 4px 0; }
+.dupe-photo { width: 64px; height: 64px; object-fit: contain; border-radius: 6px; margin: 2px 6px 6px 0; }
+.contact-photo { display: block; width: auto; height: auto; max-width: 100%; max-height: 160px; object-fit: contain; border-radius: 6px; margin: 6px 0; }
+.photo-reference { overflow-wrap: anywhere; font-size: .82rem; }
+.photo-options { display: flex; flex-wrap: wrap; gap: 12px; }
+.photo-options .photo-choice { display: flex; flex-direction: column; align-items: flex-start; border: 1px solid var(--line); background: var(--panel); padding: 8px; border-radius: 8px; max-width: 220px; overflow-wrap: anywhere; }
+.photo-choice input { align-self: flex-start; }
 #edit-field-name { font: inherit; background: var(--panel); color: var(--ink); border: 1px solid var(--line); padding: 6px; border-radius: 6px; }
 @media (max-width: 600px) {
   #modal { padding: 8px; }
@@ -242,6 +248,11 @@ const I18N = {
     edit_custom_label: 'Lägg till anpassad etikett',
     edit_add_field: 'Lägg till fält',
     edit_add: 'Lägg till',
+    photo_thumbnail: 'Kontaktfoto',
+    photo_no_preview: 'Ingen lokal förhandsvisning',
+    photo_first: 'Första fotot i exporten',
+    photo_order_help: 'Alla markerade foton behålls. Vissa adressböcker använder bara det första fotot.',
+    photo_number: 'Foto {0}',
     merge_empty: 'Tomt värde',
     merge_binary: 'Binärt fält ({0} tecken) – kan behållas eller utelämnas',
     merge_commit: 'Slå ihop kontakter',
@@ -365,6 +376,11 @@ const I18N = {
     edit_custom_label: 'Add custom label',
     edit_add_field: 'Add field',
     edit_add: 'Add',
+    photo_thumbnail: 'Contact photo',
+    photo_no_preview: 'No local preview',
+    photo_first: 'First photo in export',
+    photo_order_help: 'All retained photos are exported. Some address books use only the first photo.',
+    photo_number: 'Photo {0}',
     merge_empty: 'Empty value',
     merge_binary: 'Binary field ({0} characters) – keep or omit',
     merge_commit: 'Merge contacts',
@@ -530,8 +546,13 @@ function parseProperty(line) {
   } else if (encodings.some(e => e.toUpperCase() === 'B') || encodings.some(e => e.toUpperCase() === 'BASE64')) {
     prop.binary = true;
   }
-  if (['PHOTO', 'LOGO', 'SOUND', 'KEY'].includes(head) && (params.VALUE || []).join('').toUpperCase() !== 'URI') prop.binary = true;
-  if (!prop.binary && !STRUCTURED_PROPS.includes(head)) prop.value = unescapeText(prop.value);
+  if (head === 'PHOTO' && !prop.binary && (isPhotoURI(prop.value) || (params.VALUE || []).some(v => /^URI$/i.test(v)))) {
+    // Older versions of this tool escaped commas/semicolons in photo URIs.
+    prop.value = prop.value.replace(/\\([,;\\])/g, '$1');
+  } else {
+    if (['PHOTO', 'LOGO', 'SOUND', 'KEY'].includes(head) && (params.VALUE || []).join('').toUpperCase() !== 'URI') prop.binary = true;
+    if (!prop.binary && !STRUCTURED_PROPS.includes(head)) prop.value = unescapeText(prop.value);
+  }
   return prop;
 }
 
@@ -547,6 +568,13 @@ function parseVCF(text, sourceFile) {
         let next = raw[++i];
         if (next.charAt(0) === ' ' || next.charAt(0) === '\t') next = next.slice(1);
         line = line.slice(0, -1) + next;
+      }
+    }
+    // Some vCard 2.1 exporters wrap base64 photos without a folding space.
+    // Stop at the next property or blank line rather than swallowing it.
+    if (/^(?:[\w-]+\.)?PHOTO[;:]/i.test(line) && /;ENCODING\s*=\s*"?(?:BASE64|B)"?(?:;|:)/i.test(line)) {
+      while (i + 1 < raw.length && /^[ \t]*[A-Za-z0-9+/]+={0,2}[ \t]*$/.test(raw[i + 1])) {
+        line += raw[++i].trim();
       }
     }
     if ((line.charAt(0) === ' ' || line.charAt(0) === '\t') && lines.length) {
@@ -764,6 +792,7 @@ function createMergeDraft(list) {
 
 // Keep unknown properties, group associations and distinct values intact.
 function exactPropSig(p) {
+  if (p.name === 'PHOTO') p = photoForExport(p);
   return JSON.stringify([p.group, p.name, Object.keys(p.params).sort().map(k => [k, p.params[k]]), p.value, p.binary]);
 }
 
@@ -786,8 +815,10 @@ function isOrphanedLabel(card, p) {
   return owners.length > 0 && !owners.some(other => other.included);
 }
 
-function editDraftProps(card) {
-  return card.props.filter(p => p.included && !isOrphanedLabel(card, p)).map(cloneProp);
+function editDraftProps(card, preferredPhotoKey) {
+  const entries = card.props.map((prop, propIndex) => ({ prop, propIndex, cardIndex: 0 }))
+    .filter(e => e.prop.included && !isOrphanedLabel(card, e.prop));
+  return preferPhoto(entries, preferredPhotoKey).map(e => cloneProp(e.prop));
 }
 
 function createEditDraft(c) {
@@ -906,7 +937,112 @@ function consolidateLabeledEntries(entries, statuses, omittedTypes) {
   return entries.filter(e => !removed.has(e));
 }
 
-function resolveInteractiveMerge(draft, omittedTypes) {
+const PHOTO_FORMATS = {
+  JPEG: 'image/jpeg', JPG: 'image/jpeg', PNG: 'image/png', GIF: 'image/gif',
+  WEBP: 'image/webp', BMP: 'image/bmp', TIFF: 'image/tiff', TIF: 'image/tiff',
+  AVIF: 'image/avif', HEIC: 'image/heic', HEIF: 'image/heif', SVG: 'image/svg+xml'
+};
+const THUMBNAIL_MIMES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/bmp', 'image/avif']);
+
+function isPhotoURI(value) {
+  return /^[a-z][a-z0-9+.-]*:/i.test(value);
+}
+
+function canonicalBase64(value) {
+  const clean = value.replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+  let digits = clean.replace(/=+$/, '');
+  const rest = digits.length % 4;
+  if (rest === 1 || (clean.includes('=') && clean.length % 4 !== 0)) return null;
+  // Ignore unused zero-padding bits: equal decoded bytes get the same key.
+  if (rest) {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const last = alphabet.indexOf(digits[digits.length - 1]);
+    digits = digits.slice(0, -1) + alphabet[last & (rest === 2 ? 48 : 60)];
+  }
+  return digits.padEnd(Math.ceil(digits.length / 4) * 4, '=');
+}
+
+function inferPhotoMime(payload) {
+  // Read only the header, not the entire image. This also handles legacy
+  // embedded photos that omit a MIME/TYPE parameter.
+  const bytes = atob(payload.slice(0, 24));
+  if (bytes.startsWith('\xff\xd8\xff')) return 'image/jpeg';
+  if (bytes.startsWith('\x89PNG\r\n\x1a\n')) return 'image/png';
+  if (bytes.startsWith('GIF87a') || bytes.startsWith('GIF89a')) return 'image/gif';
+  if (bytes.startsWith('BM')) return 'image/bmp';
+  if (bytes.startsWith('RIFF') && bytes.slice(8, 12) === 'WEBP') return 'image/webp';
+  if (bytes.slice(4, 12) === 'ftypavif') return 'image/avif';
+  return null;
+}
+
+function photoInfo(p) {
+  if (p.name !== 'PHOTO') return null;
+  if (!p.binary) {
+    const data = p.value.match(/^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
+    if (data) {
+      const payload = canonicalBase64(data[2]);
+      if (payload) return { kind: 'embedded', mime: data[1].toLowerCase(), payload, dataURI: true };
+    }
+    return { kind: 'uri', value: p.value };
+  }
+  const payload = canonicalBase64(p.value);
+  const mime = (p.params.MEDIATYPE || []).find(v => /^image\/[a-z0-9.+-]+$/i.test(v)) ||
+    (p.params.TYPE || []).map(v => PHOTO_FORMATS[v.toUpperCase()] ||
+      (/^image\/[a-z0-9.+-]+$/i.test(v) ? v : null)).find(Boolean);
+  return payload ? { kind: 'embedded', mime: mime ? mime.toLowerCase() : inferPhotoMime(payload), payload, dataURI: false } : { kind: 'binary' };
+}
+
+// The export remains vCard 3.0. Convert valid base64 data URIs to its
+// inline PHOTO representation, and preserve non-embedded references as URIs.
+function photoForExport(prop) {
+  const p = cloneProp(prop);
+  const info = photoInfo(p);
+  if (!info) return p;
+  if (info.kind === 'uri') {
+    p.params.VALUE = ['URI'];
+    return p;
+  }
+  if (info.kind !== 'embedded') return p;
+  p.binary = true;
+  p.value = info.payload;
+  p.params.ENCODING = ['b'];
+  if ((p.params.VALUE || []).every(v => /^(URI|BINARY)$/i.test(v))) delete p.params.VALUE;
+  if (info.mime) {
+    const format = Object.keys(PHOTO_FORMATS).find(key => PHOTO_FORMATS[key] === info.mime) ||
+      info.mime.slice('image/'.length).toUpperCase();
+    // Normalize transport-only labels such as JPG/JPEG, without dropping other
+    // TYPE values or non-transport parameters attached to the original photo.
+    const types = (p.params.TYPE || []).filter(v =>
+      PHOTO_FORMATS[v.toUpperCase()] !== info.mime && v.toLowerCase() !== info.mime);
+    p.params.TYPE = uniqueTypes([format].concat(types));
+    if ((p.params.MEDIATYPE || []).every(v => v.toLowerCase() === info.mime)) delete p.params.MEDIATYPE;
+  }
+  return p;
+}
+
+function photoThumbnailSource(p) {
+  const info = photoInfo(p);
+  // Never load an external URL or arbitrary active content such as SVG.
+  return info && info.kind === 'embedded' && THUMBNAIL_MIMES.has(info.mime)
+    ? 'data:' + info.mime + ';base64,' + info.payload : null;
+}
+
+function photoEntryKey(e) {
+  return e.cardIndex + ':' + e.propIndex;
+}
+
+function preferPhoto(entries, key) {
+  if (!key) return entries;
+  const first = entries.findIndex(e => e.prop.name === 'PHOTO');
+  const chosen = entries.findIndex(e => e.prop.name === 'PHOTO' && photoEntryKey(e) === key);
+  if (first < 0 || chosen <= first) return entries;
+  const ordered = entries.slice();
+  ordered.splice(first, 0, ordered.splice(chosen, 1)[0]);
+  return ordered;
+}
+
+function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey) {
   const statuses = draft.map(c => c.props.map(() => 'merge_excluded'));
   let entries = [];
   const seen = new Set();
@@ -961,7 +1097,7 @@ function resolveInteractiveMerge(draft, omittedTypes) {
       statuses[cardIndex][propIndex] = 'merge_kept';
     });
   });
-  entries = consolidateLabeledEntries(entries, statuses, omittedTypes);
+  entries = preferPhoto(consolidateLabeledEntries(entries, statuses, omittedTypes), preferredPhotoKey);
   const fn = entries.find(e => e.prop.name === 'FN');
   const n = entries.find(e => e.prop.name === 'N');
   const generated = (name, value) => ({ prop: { group: null, name, params: {}, value, binary: false }, cardIndex: null });
@@ -984,6 +1120,7 @@ function resolveInteractiveMerge(draft, omittedTypes) {
 }
 
 function serializeProp(p) {
+  if (p.name === 'PHOTO') p = photoForExport(p);
   let s = (p.group ? p.group + '.' : '') + p.name;
   for (const k of Object.keys(p.params).sort()) {
     const vals = p.params[k];
@@ -991,6 +1128,7 @@ function serializeProp(p) {
   }
   let raw;
   if (p.binary) raw = p.value.replace(/\s+/g, '');
+  else if (p.name === 'PHOTO') raw = p.value.replace(/\r/g, '%0D').replace(/\n/g, '%0A');
   else if (STRUCTURED_PROPS.includes(p.name)) {
     raw = splitUnescaped(p.value, ';').map(c => escapeText(unescapeText(c))).join(';');
   } else raw = escapeText(p.value);
@@ -1063,6 +1201,7 @@ function serializeCSV(contacts) {
 const api = {
   parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts,
   createMergeDraft, resolveInteractiveMerge, createEditDraft, editDraftProps, addCustomLabel,
+  photoInfo, photoThumbnailSource,
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
   normPhone, phoneKey, normName, normEmail, stripDiacritics, unescapeText, escapeText,
   getValues, getProps, pairScore, contactKey, t, I18N,
@@ -1083,6 +1222,7 @@ const state = {
   mergeDraft: null,
   editorMode: null,
   omittedTypes: new Map(),
+  preferredPhotoKey: null,
   mergeTrigger: null
 };
 
@@ -1247,6 +1387,10 @@ function renderDupes() {
         '<div class="top"><input type="checkbox" class="dupe-check" data-gid="' + esc(g.id) + '" data-cid="' + esc(c.id) + '" checked>' +
         '<input type="radio" name="primary-' + esc(g.id) + '" value="' + esc(c.id) + '"' + (i === 0 ? ' checked' : '') + ' title="' + esc(t('keep_primary')) + '">' +
         '<span class="nm">' + esc(name) + '</span></div>' +
+        getProps(c, 'PHOTO').map(p => {
+          const src = photoThumbnailSource(p);
+          return src ? '<img class="dupe-photo" loading="lazy" alt="' + esc(t('photo_thumbnail')) + '" src="' + esc(src) + '">' : '';
+        }).join('') +
         '<dl>' +
         (contactPhones(c).length ? '<dt>' + esc(t('card_phone')) + '</dt><dd>' + labeledFieldHTML(c, 'TEL') + '</dd>' : '') +
         (contactEmails(c).length ? '<dt>' + esc(t('card_email')) + '</dt><dd>' + labeledFieldHTML(c, 'EMAIL') + '</dd>' : '') +
@@ -1327,13 +1471,23 @@ function refreshDraftRows(statuses) {
 
 function updateDraftEditor() {
   if (state.editorMode === 'merge') updateMergePreview();
-  else refreshDraftRows(state.mergeDraft.map(card => card.props.map(p =>
-    !p.included ? 'merge_excluded' : isOrphanedLabel(card, p) ? 'merge_orphan_label' : 'merge_kept')));
+  else {
+    refreshDraftRows(state.mergeDraft.map(card => card.props.map(p =>
+      !p.included ? 'merge_excluded' : isOrphanedLabel(card, p) ? 'merge_orphan_label' : 'merge_kept')));
+    updatePhotoChoices(editPhotoEntries(state.mergeDraft[0]));
+  }
 }
 
 function bindDraftInputs(form) {
   form.addEventListener('input', e => {
     const el = e.target;
+    if (el.matches('.photo-first')) {
+      state.preferredPhotoKey = el.value;
+      updateDraftEditor();
+      const replacement = Array.from(form.querySelectorAll('.photo-first')).find(input => input.value === el.value);
+      if (replacement) replacement.focus({ preventScroll: true });
+      return;
+    }
     if (el.matches('.merge-label-choice')) {
       const key = el.dataset.labelKey;
       const excluded = state.omittedTypes.get(key) || new Set();
@@ -1378,6 +1532,7 @@ function openEdit(cid, trigger) {
   if (!c) return;
   state.mergeDraft = [createEditDraft(c)];
   state.editorMode = 'edit';
+  state.preferredPhotoKey = null;
   state.mergeTrigger = trigger;
   const modal = document.getElementById('modal');
   modal.innerHTML =
@@ -1385,6 +1540,7 @@ function openEdit(cid, trigger) {
     '<p class="source-files">' + esc(t('source_files') + ': ' + sourceFilesText(c)) + '</p>' +
     '<form id="edit-form" data-cid="' + esc(cid) + '">' +
     '<div id="draft-fields-0">' + state.mergeDraft[0].props.map((p, j) => mergeFieldHTML(p, 0, j)).join('') + '</div>' +
+    '<section class="merge-preview" id="photo-choices" hidden></section>' +
     '<div class="toolbar"><label for="edit-field-name">' + esc(t('edit_add_field')) + '</label>' +
     '<select id="edit-field-name">' + ['FN', 'N', 'TEL', 'EMAIL', 'ADR', 'ORG', 'TITLE', 'NOTE', 'URL', 'BDAY', 'NICKNAME'].map(name =>
       '<option value="' + name + '">' + (name === 'FN' ? esc(t('merge_fn')) : name === 'N' ? esc(t('merge_n')) : name) + '</option>').join('') +
@@ -1399,7 +1555,7 @@ function openEdit(cid, trigger) {
 function saveEdit(cid) {
   const c = state.contacts.find(x => x.id === cid);
   if (!c || state.editorMode !== 'edit') return;
-  c.props = editDraftProps(state.mergeDraft[0]);
+  c.props = editDraftProps(state.mergeDraft[0], state.preferredPhotoKey);
   closeModal();
   recompute();
   toast(t('toast_updated'));
@@ -1416,6 +1572,40 @@ function mergePropertyLabel(p) {
   const name = p.name === 'FN' ? t('merge_fn') : p.name === 'N' ? t('merge_n') : p.name;
   return (p.group ? p.group + '.' : '') + name +
     Object.keys(p.params).sort().map(k => ';' + k + '=' + p.params[k].join(',')).join('');
+}
+
+function photoValueHTML(p) {
+  const info = photoInfo(p);
+  const src = photoThumbnailSource(p);
+  if (src) {
+    return '<img class="contact-photo" loading="lazy" decoding="async" alt="' + esc(t('photo_thumbnail')) +
+      '" src="' + esc(src) + '"><span class="merge-help">' + esc(info.mime) + '</span>';
+  }
+  if (info.kind === 'uri') {
+    // The URI is only text; never use it as an image src or clickable link.
+    const description = info.value.startsWith('data:') ? t('photo_no_preview') : info.value;
+    return '<div class="merge-help">' + esc(t('photo_no_preview')) + '</div><div class="photo-reference">' + esc(description) + '</div>';
+  }
+  return '<div class="merge-help">' + esc(t('photo_no_preview')) + '</div>';
+}
+
+function updatePhotoChoices(entries) {
+  const panel = document.getElementById('photo-choices');
+  if (!panel) return;
+  const photos = entries.filter(e => e.prop.name === 'PHOTO');
+  panel.hidden = photos.length < 2;
+  panel.innerHTML = photos.length < 2 ? '' : '<h3>' + esc(t('photo_first')) + '</h3>' +
+    '<p class="merge-help">' + esc(t('photo_order_help')) + '</p><div class="photo-options">' +
+    photos.map((e, i) => '<label class="photo-choice"><input type="radio" name="first-photo" class="photo-first" value="' +
+      esc(photoEntryKey(e)) + '"' + (i === 0 ? ' checked' : '') + '>' +
+      '<span>' + esc(t('photo_number', i + 1)) + '</span>' +
+      (state.editorMode === 'merge' ? '<span class="merge-help">' + esc(mergeCardLabel(e.cardIndex)) + '</span>' : '') +
+      photoValueHTML(e.prop) + '</label>').join('') + '</div>';
+}
+
+function editPhotoEntries(card) {
+  return preferPhoto(card.props.map((prop, propIndex) => ({ prop, propIndex, cardIndex: 0 }))
+    .filter(e => e.prop.included), state.preferredPhotoKey);
 }
 
 function mergeValueText(p) {
@@ -1437,7 +1627,8 @@ function mergeFieldHTML(p, cardIndex, propIndex) {
     (readonly ? '<strong class="merge-field-label">' + esc(label) + '</strong>' :
       '<label class="merge-keep"><input type="checkbox" class="merge-include"' + attrs +
       (p.included ? ' checked' : '') + ' aria-label="' + esc(t('merge_keep', label)) + '"><span class="merge-field-label">' + esc(label) + '</span></label>') +
-    (p.binary || readonly ? '<div class="merge-help">' + esc(mergeValueText(p)) + '</div>' :
+    (p.name === 'PHOTO' ? photoValueHTML(p) :
+      p.binary || readonly ? '<div class="merge-help">' + esc(mergeValueText(p)) + '</div>' :
       (hint ? '<div class="merge-help" id="merge-hint-' + key + '">' + esc(t(hint)) + '</div>' : '') +
       '<textarea rows="' + (p.value.includes('\n') || p.name === 'NOTE' ? 3 : 2) +
       '" class="merge-value"' + attrs + ' aria-label="' + esc(label) + '"' +
@@ -1452,9 +1643,9 @@ function mergeFieldHTML(p, cardIndex, propIndex) {
 }
 
 function updateMergePreview() {
-  const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedTypes);
+  const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey);
   const entryHTML = e => '<dt>' + esc(mergePropertyLabel(e.prop)) + '</dt><dd>' +
-    esc(mergeValueText(e.prop)) + '</dd><dd class="merge-source">' +
+    (e.prop.name === 'PHOTO' ? photoValueHTML(e.prop) : esc(mergeValueText(e.prop))) + '</dd><dd class="merge-source">' +
     esc(e.cardIndex === null ? t('merge_generated') : e.contributors ?
       Array.from(new Set(e.contributors.map(c => mergeCardLabel(c.cardIndex)))).join(' · ') :
       mergeCardLabel(e.cardIndex)) + '</dd>';
@@ -1470,6 +1661,7 @@ function updateMergePreview() {
     '<dl><dt>VERSION</dt><dd>3.0</dd>' +
     resolved.contact.props.map(p => entryHTML(byProp.get(p))).join('') + '</dl>';
   refreshDraftRows(resolved.statuses);
+  updatePhotoChoices(resolved.entries);
   const consolidated = resolved.entries.filter(e => e.types && e.types.length && e.contributors.length > 1);
   const panel = document.getElementById('merge-label-preview');
   panel.hidden = !consolidated.length;
@@ -1488,6 +1680,7 @@ function openInteractiveMerge(gid, trigger) {
   if (!selection) return;
   state.mergeDraft = createMergeDraft(selection.ordered);
   state.editorMode = 'merge';
+  state.preferredPhotoKey = null;
   state.omittedTypes = new Map();
   state.mergeTrigger = trigger;
   const modal = document.getElementById('modal');
@@ -1502,6 +1695,7 @@ function openInteractiveMerge(gid, trigger) {
       '<div class="merge-source">' + esc(t('source_files') + ': ' + sourceFilesText(c)) + '</div>' +
       '<div id="draft-fields-' + i + '">' + c.props.map((p, j) => mergeFieldHTML(p, i, j)).join('') + '</div></section>').join('') + '</div>' +
     '<section class="merge-preview" id="merge-label-preview" hidden></section>' +
+    '<section class="merge-preview" id="photo-choices" hidden></section>' +
     '<details class="merge-output"><summary>' + esc(t('merge_output')) + '</summary>' +
     '<div id="merge-output-fields"></div></details><p class="merge-help">' + esc(t('merge_originals')) + '</p>' +
     '<div class="modal-actions"><button type="button" data-action="close-modal">' + esc(t('cancel')) + '</button>' +
@@ -1513,7 +1707,7 @@ function openInteractiveMerge(gid, trigger) {
 
 function commitInteractiveMerge() {
   if (!state.mergeDraft) return;
-  const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedTypes);
+  const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey);
   if (!resolved.valid) return;
   const ids = new Set(state.mergeDraft.map(c => c.id));
   const originals = activeContacts().filter(c => ids.has(c.id));
@@ -1542,6 +1736,7 @@ function closeModal() {
     state.mergeDraft = null;
     state.editorMode = null;
     state.omittedTypes = new Map();
+    state.preferredPhotoKey = null;
     state.mergeTrigger = null;
     if (trigger && trigger.isConnected) trigger.focus();
   }

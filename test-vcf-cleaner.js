@@ -305,6 +305,51 @@ custom.value = 'New label';
 eq('new custom label exported with correct field', getLabel(V.parseVCF(V.serializeVCF([{props: V.editDraftProps(editDraft)}]))[0], editDraft.props[newLabelIndex].group), 'New label');
 eq('normal editor does not mutate imported cards before saving', JSON.stringify([labelA, labelB]), labelSnapshot);
 
+console.log('== Photo handling ==');
+// Two distinct, valid 1x1 PNG files (embedded fixtures, no network).
+const pngA = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA1sAAAAASUVORK5CYII=';
+const pngB = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNg+A8AAQUCAASpF3UAAAAASUVORK5CYII=';
+const imageA = labeledCard(['PHOTO;ENCODING=b;TYPE=PNG:' + pngA]);
+const imageB = V.parseVCF(['BEGIN:VCARD', 'VERSION:4.0', 'FN:Same Contact',
+  'PHOTO:data:image/png;base64,' + pngA, 'PHOTO;VALUE=URI:https://example.invalid/picture?a=1,2;b=3',
+  'PHOTO:data:image/png;base64,' + pngB, 'END:VCARD'].join('\r\n'))[0];
+eq('vCard 4 data URI recognized as URI and not raw base64', V.getProps(imageB, 'PHOTO')[0].binary, false);
+eq('local embedded photo produces safe data source', V.photoThumbnailSource(V.getProps(imageA, 'PHOTO')[0]), 'data:image/png;base64,' + pngA);
+eq('remote photo URI never gets thumbnail source', V.photoThumbnailSource(V.getProps(imageB, 'PHOTO')[1]), null);
+const svg = labeledCard(['PHOTO:data:image/svg+xml;base64,PHN2Zy8+']);
+eq('SVG does not get thumbnail source', V.photoThumbnailSource(V.getProps(svg, 'PHOTO')[0]), null);
+const untyped = labeledCard(['PHOTO;ENCODING=BASE64:' + pngA]);
+eq('preview recognizes missing legacy photo type', V.photoThumbnailSource(V.getProps(untyped, 'PHOTO')[0]), 'data:image/png;base64,' + pngA);
+const oldImage = V.parseVCF(['BEGIN:VCARD', 'VERSION:2.1', 'FN:Same Contact',
+  'PHOTO;ENCODING=BASE64;TYPE=PNG:', pngA.slice(0, 40), pngA.slice(40),
+  'TEL:123456789', 'END:VCARD'].join('\r\n'))[0];
+eq('unindented base64 continuation reassembled', V.getValues(oldImage, 'PHOTO'), [pngA]);
+eq('next field after unindented base64 not swallowed', V.contactPhones(oldImage), ['123456789']);
+const photoDraft = V.createMergeDraft([imageA, imageB, oldImage]);
+const photoResolved = V.resolveInteractiveMerge(photoDraft);
+eq('cross-format identical photos deduplicated and distinct ones retained', V.getProps(photoResolved.contact, 'PHOTO').length, 3);
+eq('quick merge retains both distinct image contents and URI', V.getProps(V.mergeContacts([imageA, imageB, oldImage]), 'PHOTO').length, 3);
+const uriPhoto = photoResolved.entries.find(e => e.prop.name === 'PHOTO' && e.prop.value.startsWith('https:'));
+const requestedFirst = uriPhoto.cardIndex + ':' + uriPhoto.propIndex;
+const orderedPhoto = V.resolveInteractiveMerge(photoDraft, null, requestedFirst);
+eq('selected preferred image reference placed first', V.getValues(orderedPhoto.contact, 'PHOTO')[0],
+  'https://example.invalid/picture?a=1,2;b=3');
+const photoExport = V.parseVCF(V.serializeVCF([orderedPhoto.contact]))[0];
+eq('photo order and URI punctuation survive export', V.getValues(photoExport, 'PHOTO'),
+  ['https://example.invalid/picture?a=1,2;b=3', pngA, pngB]);
+eq('data URI exported as vCard 3 inline base64', V.getProps(photoExport, 'PHOTO')[2].params.ENCODING, ['b']);
+eq('second distinct photo retains media type', V.getProps(photoExport, 'PHOTO')[2].params.TYPE, ['PNG']);
+photoDraft[1].props.find(p => p.name === 'PHOTO' && p.value.endsWith(pngB)).included = false;
+eq('unchecking a photo omits its payload', V.getProps(V.resolveInteractiveMerge(photoDraft).contact, 'PHOTO').length, 2);
+const photoEdit = V.createEditDraft(imageB);
+const photoEditIndex = photoEdit.props.findIndex(p => p.name === 'PHOTO' && p.value.endsWith(pngB));
+eq('ordinary editor can reorder retained photos', V.getValues({props: V.editDraftProps(photoEdit, '0:' + photoEditIndex)}, 'PHOTO')[0],
+  'data:image/png;base64,' + pngB);
+const imageMeta = labeledCard(['PHOTO;ENCODING=b;TYPE=PNG;X-CROP=one:' + pngA, 'PHOTO;ENCODING=b;TYPE=PNG;X-CROP=two:' + pngA]);
+eq('same photo with conflicting metadata not silently collapsed', V.getProps(V.mergeContacts([imageMeta, imageA]), 'PHOTO').length, 3);
+eq('same decoded bytes with differing base64 spacing/padding deduplicated',
+  V.getProps(V.mergeContacts([imageA, labeledCard(['PHOTO;ENCODING=b;TYPE=PNG:' + pngA.replace(/=+$/, '')])]), 'PHOTO').length, 1);
+
 console.log('== Serialisering ==');
 const out = V.serializeVCF([m, b]);
 ok('innehåller BEGIN/END', out.indexOf('BEGIN:VCARD') !== -1 && out.indexOf('END:VCARD') !== -1);

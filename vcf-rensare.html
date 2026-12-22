@@ -117,6 +117,12 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-keep input { flex-shrink: 0; margin-top: 3px; }
 .merge-field .merge-status { font-size: .78rem; color: var(--muted); }
 .merge-field[data-status="merge_kept"] .merge-status { color: var(--ok); font-weight: 600; }
+.merge-comparison .merge-variant-control { display: flex; align-items: center; gap: 5px; font-size: .73rem; font-weight: 600; margin: 3px 0; padding: 2px 4px; background: var(--group); border-radius: 4px; color: var(--ink); }
+.merge-comparison .merge-variant-control[hidden] { display: none; }
+.merge-comparison .merge-variant-control.unselected { background: var(--chip); color: var(--muted); font-weight: 400; }
+.merge-comparison .merge-field[data-status="merge_other_metadata"] .merge-field-label,
+.merge-comparison .merge-field[data-status="merge_other_metadata"] .merge-associated-label { color: var(--muted); }
+.merge-label-result .merge-omit-copies { margin-left: 8px; }
 .merge-field.omitted { color: var(--muted); }
 .merge-field.omitted .merge-keep, .merge-field.omitted .merge-value, .merge-field.omitted .merge-types { color: var(--muted); }
 .merge-field.omitted .merge-value, .merge-field.omitted .merge-types { background: var(--bg); }
@@ -271,8 +277,13 @@ const I18N = {
     merge_other_singleton: 'Ett tidigare värde väljs',
     merge_duplicate: 'Identiskt fält finns redan',
     merge_consolidated: 'Sammanslaget – etiketter kombineras',
+    merge_other_metadata: 'Endast värde/TYPE behålls',
+    merge_metadata_omitted: 'Andra metadata valda',
+    merge_use_metadata: 'Använd metadata',
+    merge_metadata_hint: 'Välj en uppsättning metadata för samma värde. TYPE-etiketter kombineras separat.',
+    merge_omit_copies: 'Utelämna alla kopior',
     merge_orphan_label: 'Utelämnas tillsammans med det tillhörande fältet',
-    merge_labels: 'Etiketter på sammanslagna fält',
+    merge_labels: 'Sammanslagna fält',
     edit_types: 'TYPE-etiketter (kommaseparerade)',
     edit_custom_label: 'Lägg till anpassad etikett',
     edit_add_field: 'Lägg till fält',
@@ -404,8 +415,13 @@ const I18N = {
     merge_other_singleton: 'An earlier value is selected',
     merge_duplicate: 'Identical field already retained',
     merge_consolidated: 'Consolidated – labels combined',
+    merge_other_metadata: 'Only value/TYPE retained',
+    merge_metadata_omitted: 'Other metadata selected',
+    merge_use_metadata: 'Use metadata',
+    merge_metadata_hint: 'Choose one set of metadata for each value. TYPE labels are combined separately.',
+    merge_omit_copies: 'Omit all copies',
     merge_orphan_label: 'Omitted with the associated field',
-    merge_labels: 'Labels on consolidated fields',
+    merge_labels: 'Consolidated fields',
     edit_types: 'TYPE labels (comma-separated)',
     edit_custom_label: 'Add custom label',
     edit_add_field: 'Add field',
@@ -1167,7 +1183,38 @@ function setTypes(p, values) {
   else delete p.params.TYPE;
 }
 
-function consolidateLabeledEntries(entries, statuses, omittedTypes) {
+// A metadata variant is the non-TYPE parameter bundle plus its associated
+// custom label properties. TYPE values, formatting/case of an equivalent
+// value, and card-local group identifiers do not create extra variants.
+function metadataSignature(p, companions) {
+  return JSON.stringify([nonTypeParams(p), companions.map(e =>
+    exactPropSig(Object.assign({}, e.prop, { group: null }))).sort()]);
+}
+
+function metadataWeight(p, companions) {
+  return nonTypeParams(p).filter(([, values]) => values.some(v => v.trim())).length +
+    companions.filter(e => nonemptyMergeProp(e.prop)).length;
+}
+
+function sourcePropertyRef(e) {
+  return { cardIndex: e.cardIndex, propIndex: e.propIndex };
+}
+
+function preferredPhoneSpelling(owner, bucket) {
+  const explicit = bucket.find(c => {
+    const parsed = parsedPhone(c.entry.prop.value);
+    return parsed && parsed.number.startsWith('+');
+  });
+  if (!explicit) return owner.value;
+  // Preserve the selected variant's syntax (tel: URI vs plain number) while
+  // preferring an explicit international form. Extensions have already been
+  // compared separately, so a plain number can never lose an extension here.
+  const value = explicit.entry.prop.value.trim();
+  const isURI = /^tel:/i.test(owner.value.trim());
+  return isURI ? (/^tel:/i.test(value) ? value : 'tel:' + value) : value.replace(/^tel:/i, '');
+}
+
+function consolidateLabeledEntries(entries, statuses, omittedTypes, preferredVariants) {
   const byGroup = new Map();
   entries.forEach(e => {
     if (!e.prop.group) return;
@@ -1180,58 +1227,126 @@ function consolidateLabeledEntries(entries, statuses, omittedTypes) {
     const p = e.prop;
     if (!isLabeledProp(p) || !p.value.trim()) return;
     const members = p.group ? byGroup.get(p.group) : [];
-    // A group with multiple labeled fields may have a shared label; leave intact.
-    if (members.filter(m => isLabeledProp(m.prop)).length > 1) return;
     const companions = members.filter(m => m !== e);
-    const companionKey = companions.length ? JSON.stringify(companions.map(m =>
-      exactPropSig(Object.assign({}, m.prop, { group: null }))).sort()) : '';
-    const key = JSON.stringify([p.name, labeledValueKey(p, context), nonTypeParams(p)]);
+    // Do not discard unrelated grouped properties or remove one owner of a
+    // shared label. Complex groups must be reviewed as separate fields.
+    if (companions.some(m => !GROUP_LABEL_PROPS.includes(m.prop.name))) return;
+    const key = JSON.stringify([p.name, labeledValueKey(p, context)]);
     if (!buckets.has(key)) buckets.set(key, []);
-    buckets.get(key).push({ entry: e, companions, companionKey });
+    buckets.get(key).push({ entry: e, companions, key: metadataSignature(p, companions) });
   });
   const removed = new Set();
+  const replacements = new Map();
   const mark = (e, status) => { statuses[e.cardIndex][e.propIndex] = status; };
-  buckets.forEach(bucket => {
-    const associations = Array.from(new Set(bucket.map(c => c.companionKey).filter(Boolean)));
-    const partitions = new Map();
+  buckets.forEach((bucket, metadataKey) => {
+    const variants = new Map();
     bucket.forEach(c => {
-      // Attach a plain standard label to the sole known custom association when
-      // unambiguous. Different custom labels remain separate instead of guessing.
-      const key = c.companionKey || (associations.length === 1 ? associations[0] : '');
-      if (!partitions.has(key)) partitions.set(key, []);
-      partitions.get(key).push(c);
-    });
-    partitions.forEach(partition => {
-      const old = partition[0].entry;
-      const owner = partition.find(c => c.companions.length) || partition.find(c => c.entry.prop.group);
-      if (owner) old.prop.group = owner.entry.prop.group;
-      old.contributors = partition.map(c => ({ cardIndex: c.entry.cardIndex, propIndex: c.entry.propIndex }));
-      partition.slice(1).forEach(c => {
-        const e = c.entry;
-        const before = exactPropSig(Object.assign({}, old.prop, { group: null }));
-        const current = exactPropSig(Object.assign({}, e.prop, { group: null }));
-        setTypes(old.prop, uniqueTypes((old.prop.params.TYPE || []).concat(e.prop.params.TYPE || [])));
-        mark(e, before === current ? 'merge_duplicate' : 'merge_consolidated');
-        removed.add(e);
-        if (c !== owner) c.companions.forEach(m => { removed.add(m); mark(m, 'merge_duplicate'); });
+      if (!variants.has(c.key)) variants.set(c.key, {
+        key: c.key, weight: metadataWeight(c.entry.prop, c.companions),
+        cards: new Set(), members: []
       });
-      // Only prefer an international spelling when it actually contributes
-      // to this consolidated field. Separate label/parameter partitions and
-      // unmatched national numbers must not be rewritten.
-      if (old.prop.name === 'TEL') {
-        const explicit = partition.find(c => {
-          const parsed = parsedPhone(c.entry.prop.value);
-          return parsed && parsed.number.startsWith('+');
-        });
-        if (explicit) old.prop.value = explicit.entry.prop.value;
-      }
-      old.types = uniqueTypes(old.prop.params.TYPE || []);
-      old.labelKey = old.contributors.map(c => c.cardIndex + ':' + c.propIndex).join('|');
-      const excluded = omittedTypes && omittedTypes.get(old.labelKey);
-      if (excluded) setTypes(old.prop, old.types.filter(v => !excluded.has(v.toUpperCase())));
+      const variant = variants.get(c.key);
+      variant.cards.add(c.entry.cardIndex);
+      variant.members.push(c);
     });
+    // Count distinct cards, not repeated properties in one card. Stable
+    // order breaks equal-count/equal-metadata ties with the primary card.
+    const ranked = Array.from(variants.values()).sort((a, b) =>
+      b.cards.size - a.cards.size || b.weight - a.weight);
+    const chosen = variants.get(preferredVariants && preferredVariants.get(metadataKey)) || ranked[0];
+    const owner = chosen.members[0];
+    const prop = cloneProp(owner.entry.prop);
+    if (prop.name === 'TEL' && bucket.length > 1) prop.value = preferredPhoneSpelling(prop, bucket);
+    const result = Object.assign({}, owner.entry, {
+      prop, contributors: bucket.map(c => sourcePropertyRef(c.entry)),
+      metadataKey, selectedVariantKey: chosen.key,
+      metadataVariants: ranked.map(v => ({
+        key: v.key, contributors: v.members.map(c => sourcePropertyRef(c.entry))
+      }))
+    });
+    result.types = uniqueTypes(bucket.flatMap(c => c.entry.prop.params.TYPE || []));
+    result.labelKey = result.contributors.map(c => c.cardIndex + ':' + c.propIndex).join('|');
+    const excluded = omittedTypes && omittedTypes.get(result.labelKey);
+    setTypes(prop, result.types.filter(v => !excluded || !excluded.has(v.toUpperCase())));
+
+    const ownerLabels = new Set(owner.companions.map(e =>
+      exactPropSig(Object.assign({}, e.prop, { group: null }))));
+    bucket.forEach(c => {
+      const e = c.entry;
+      // The selected metadata comes from exactly one source variant. All
+      // retained inputs still contribute their standard TYPE labels.
+      if (c === owner) mark(e, 'merge_kept');
+      else if (c.key !== chosen.key) mark(e, 'merge_other_metadata');
+      else {
+        const before = exactPropSig(Object.assign({}, owner.entry.prop, { group: null }));
+        const current = exactPropSig(Object.assign({}, e.prop, { group: null }));
+        mark(e, before === current ? 'merge_duplicate' : 'merge_consolidated');
+      }
+      if (c !== owner) c.companions.forEach(m => {
+        removed.add(m);
+        const sig = exactPropSig(Object.assign({}, m.prop, { group: null }));
+        mark(m, ownerLabels.has(sig) ? 'merge_duplicate' : 'merge_metadata_omitted');
+      });
+      if (c !== bucket[0]) removed.add(e);
+    });
+    // Keep the output in the position of the earliest equivalent value even
+    // when the chosen variant comes from a later card.
+    replacements.set(bucket[0].entry, result);
   });
-  return entries.filter(e => !removed.has(e));
+  return entries.filter(e => !removed.has(e)).map(e => replacements.get(e) || e);
+}
+
+// Locate the single shared choice for an equivalent value. Multiple source
+// controls in the same variant all reflect this one choice, including cases
+// where their TYPE labels or the capitalization of the value differ.
+function findMergeVariant(entries, cardIndex, propIndex) {
+  for (const entry of entries) {
+    if (!entry.metadataVariants || entry.metadataVariants.length < 2) continue;
+    const variant = entry.metadataVariants.find(v => v.contributors.some(c =>
+      c.cardIndex === cardIndex && c.propIndex === propIndex));
+    if (variant) return { entry, variant };
+  }
+  return null;
+}
+
+function chooseMergeVariant(entries, preferredVariants, cardIndex, propIndex, checked) {
+  const match = findMergeVariant(entries, cardIndex, propIndex);
+  if (!match) return false;
+  const { entry, variant } = match;
+  const selected = checked ? variant : entry.selectedVariantKey === variant.key
+    ? entry.metadataVariants.find(v => v.key !== variant.key) : null;
+  if (!selected) return false;
+  // Returning to the automatic default also clears the manual override.
+  if (selected.key === entry.metadataVariants[0].key) preferredVariants.delete(entry.metadataKey);
+  else preferredVariants.set(entry.metadataKey, selected.key);
+  return true;
+}
+
+// A chosen variant should not silently switch to another card just because
+// its custom label is edited, added or unchecked. Keep the chosen owner in
+// that case; changing an unselected variant leaves the selection untouched.
+function preserveMergeMetadataChoice(draft, preferredVariants, cardIndex, propIndex, edit) {
+  const card = draft[cardIndex];
+  const p = card.props[propIndex];
+  const owners = isLabeledProp(p) ? [propIndex] :
+    p.group && GROUP_LABEL_PROPS.includes(p.name)
+      ? card.props.map((other, i) => other.group === p.group && other.included && isLabeledProp(other) ? i : -1)
+        .filter(i => i !== -1) : [];
+  if (owners.length !== 1) return edit();
+  const ownerIndex = owners[0];
+  const before = resolveInteractiveMerge(draft, null, null, preferredVariants).entries.find(e =>
+    e.metadataVariants && e.metadataVariants.some(v => v.key === e.selectedVariantKey &&
+      v.contributors.some(c => c.cardIndex === cardIndex && c.propIndex === ownerIndex)));
+  const result = edit();
+  if (before) {
+    const after = resolveInteractiveMerge(draft, null, null, preferredVariants);
+    chooseMergeVariant(after.entries, preferredVariants, cardIndex, ownerIndex, true);
+  }
+  return result;
+}
+
+function omitMergeValue(draft, contributors) {
+  contributors.forEach(c => setMergeFieldIncluded(draft, c.cardIndex, c.propIndex, false));
 }
 
 const PHOTO_FORMATS = {
@@ -1339,7 +1454,7 @@ function preferPhoto(entries, key) {
   return ordered;
 }
 
-function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey) {
+function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferredVariants) {
   const statuses = draft.map(c => c.props.map(p => !p.included && isEmptyHTMLNote(p) ? 'merge_empty_html' : 'merge_excluded'));
   let entries = [];
   const seen = new Set();
@@ -1395,7 +1510,7 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey) {
       statuses[cardIndex][propIndex] = 'merge_kept';
     });
   });
-  entries = preferPhoto(consolidateLabeledEntries(entries, statuses, omittedTypes), preferredPhotoKey);
+  entries = preferPhoto(consolidateLabeledEntries(entries, statuses, omittedTypes, preferredVariants), preferredPhotoKey);
   const fn = entries.find(e => e.prop.name === 'FN');
   const n = entries.find(e => e.prop.name === 'N');
   const generated = (name, value) => ({ prop: { group: null, name, params: {}, value, binary: false }, cardIndex: null });
@@ -1419,7 +1534,7 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey) {
 
 // Compare actual draft choices rather than just tracking input events: opening
 // a dialog, inspecting a preview or changing a choice back is not an edit.
-function editorSnapshot(draft, omittedTypes, preferredPhotoKey, mode) {
+function editorSnapshot(draft, omittedTypes, preferredPhotoKey, mode, preferredVariants) {
   const omitted = Array.from(omittedTypes || [])
     .filter(([, values]) => values.size)
     .map(([key, values]) => [key, Array.from(values).sort()])
@@ -1433,7 +1548,14 @@ function editorSnapshot(draft, omittedTypes, preferredPhotoKey, mode) {
     // Choosing the original first photo (or a now-omitted photo) is a no-op.
     if (photos.slice(1).some(e => photoEntryKey(e) === preferredPhotoKey)) preferred = preferredPhotoKey;
   }
-  return JSON.stringify([draft, omitted, preferred]);
+  // Only effective choices different from the default are dirty. Stale
+  // overrides from an edited/removed value must not trigger a warning.
+  const variants = mode === 'merge' && preferredVariants && preferredVariants.size
+    ? resolveInteractiveMerge(draft, omittedTypes, null, preferredVariants).entries
+      .filter(e => e.metadataVariants && e.selectedVariantKey !== e.metadataVariants[0].key)
+      .map(e => [e.metadataKey, e.selectedVariantKey]).sort((a, b) => a[0].localeCompare(b[0]))
+    : [];
+  return JSON.stringify([draft, omitted, preferred, variants]);
 }
 
 function serializeProp(p) {
@@ -1551,7 +1673,7 @@ function csvOmitsLabelsOrPhotos(contacts) {
 
 const api = {
   parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts,
-  createMergeDraft, resolveInteractiveMerge, editorSnapshot, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, mergeColumnOrder, createEditDraft, editDraftProps, addCustomLabel,
+  createMergeDraft, resolveInteractiveMerge, chooseMergeVariant, findMergeVariant, preserveMergeMetadataChoice, omitMergeValue, editorSnapshot, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, mergeColumnOrder, createEditDraft, editDraftProps, addCustomLabel,
   photoInfo, photoThumbnailSource, hasNameConflict, canAutoMergeGroup,
   multiplePhotoContacts, csvOmitsLabelsOrPhotos,
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
@@ -1576,6 +1698,7 @@ const state = {
   editorMode: null,
   editorInitial: null,
   omittedTypes: new Map(),
+  preferredVariants: new Map(),
   preferredPhotoKey: null,
   mergeTrigger: null
 };
@@ -1809,13 +1932,13 @@ function associatedLabelText(card, p) {
     other.name === 'X-ABLABEL').map(other => other.value).filter(Boolean).join(' · ');
 }
 
-function refreshDraftRows(statuses) {
+function refreshDraftRows(statuses, entries = []) {
   state.mergeDraft.forEach((card, i) => card.props.forEach((p, j) => {
     const row = document.getElementById('merge-field-' + i + '-' + j);
     if (!row) return;
     const status = statuses[i][j];
     row.dataset.status = status;
-    const omitted = !['merge_kept', 'merge_duplicate', 'merge_consolidated'].includes(status);
+    const omitted = !['merge_kept', 'merge_duplicate', 'merge_consolidated', 'merge_other_metadata'].includes(status);
     row.classList.toggle('omitted', omitted);
     if (row.parentElement.tagName === 'TD') row.parentElement.classList.toggle('omitted', omitted);
     row.querySelector('.merge-status').textContent = t(status);
@@ -1828,6 +1951,15 @@ function refreshDraftRows(statuses) {
       keep.setAttribute('aria-label', t('merge_keep', label));
     }
     if (value) value.setAttribute('aria-label', label);
+    const variantChoice = row.querySelector('.merge-variant-choice');
+    if (variantChoice) {
+      const match = findMergeVariant(entries, i, j);
+      const control = variantChoice.closest('.merge-variant-control');
+      control.hidden = !match;
+      variantChoice.checked = !!match && match.variant.key === match.entry.selectedVariantKey;
+      control.classList.toggle('unselected', !variantChoice.checked);
+      variantChoice.setAttribute('aria-label', t('merge_use_metadata') + ' · ' + label);
+    }
     const custom = row.querySelector('.merge-associated-label');
     if (custom) custom.textContent = associatedLabelText(card, p);
   }));
@@ -1864,27 +1996,58 @@ function bindDraftInputs(form) {
       if (replacement) replacement.focus({ preventScroll: true });
       return;
     }
+    if (el.matches('.merge-variant-choice')) {
+      const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey, state.preferredVariants);
+      chooseMergeVariant(resolved.entries, state.preferredVariants,
+        Number(el.dataset.mergeCard), Number(el.dataset.mergeProp), el.checked);
+      updateDraftEditor();
+      return;
+    }
     if (!el.matches('.merge-include, .merge-value, .merge-types')) return;
     const i = Number(el.dataset.mergeCard);
     const j = Number(el.dataset.mergeProp);
     const p = state.mergeDraft[i].props[j];
-    if (el.classList.contains('merge-include')) {
-      if (state.editorMode === 'merge') setMergeFieldIncluded(state.mergeDraft, i, j, el.checked);
-      else p.included = el.checked;
-    } else {
-      if (el.classList.contains('merge-types')) setTypes(p, uniqueTypes(el.value.split(',').map(v => v.trim()).filter(Boolean)));
-      else p.value = el.value;
-      if (state.editorMode === 'merge') synchronizeMergeSelection(state.mergeDraft, i, j);
-    }
+    const edit = () => {
+      if (el.classList.contains('merge-include')) {
+        if (state.editorMode === 'merge') setMergeFieldIncluded(state.mergeDraft, i, j, el.checked);
+        else p.included = el.checked;
+      } else {
+        if (el.classList.contains('merge-types')) setTypes(p, uniqueTypes(el.value.split(',').map(v => v.trim()).filter(Boolean)));
+        else p.value = el.value;
+        if (state.editorMode === 'merge') synchronizeMergeSelection(state.mergeDraft, i, j);
+      }
+    };
+    if (state.editorMode === 'merge' && GROUP_LABEL_PROPS.includes(p.name)) {
+      preserveMergeMetadataChoice(state.mergeDraft, state.preferredVariants, i, j, edit);
+    } else edit();
     updateDraftEditor();
   });
   form.addEventListener('click', e => {
+    const omit = e.target.closest('.merge-omit-copies');
+    if (omit) {
+      const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey, state.preferredVariants);
+      const entry = resolved.entries.find(e => e.labelKey === omit.dataset.labelKey);
+      if (entry) {
+        omitMergeValue(state.mergeDraft, entry.contributors);
+        updateDraftEditor();
+        // The button is removed with the value. Return keyboard focus to a
+        // source field so the user can reselect copies if needed.
+        const first = entry.contributors[0];
+        const row = document.getElementById('merge-field-' + first.cardIndex + '-' + first.propIndex);
+        if (row) row.querySelector('.merge-include').focus();
+      }
+      return;
+    }
     const el = e.target.closest('.merge-add-label, .edit-add-field');
     if (!el) return;
     const i = Number(el.dataset.mergeCard || 0);
     const card = state.mergeDraft[i];
     if (el.classList.contains('merge-add-label')) {
-      if (!addCustomLabel(card, Number(el.dataset.mergeProp))) return;
+      const j = Number(el.dataset.mergeProp);
+      const add = () => addCustomLabel(card, j);
+      if (!(state.editorMode === 'merge'
+        ? preserveMergeMetadataChoice(state.mergeDraft, state.preferredVariants, i, j, add)
+        : add())) return;
     } else {
       const name = document.getElementById('edit-field-name').value;
       card.props.push({ group: null, name, params: {}, value: '', binary: false, included: true });
@@ -1940,7 +2103,7 @@ function saveEdit(cid) {
 }
 
 function showDraftDialog(modal) {
-  state.editorInitial = editorSnapshot(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey, state.editorMode);
+  state.editorInitial = editorSnapshot(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey, state.editorMode, state.preferredVariants);
   modal.setAttribute('aria-labelledby', 'merge-title');
   modal.classList.add('open');
   document.querySelectorAll('header, main, footer').forEach(el => { el.inert = true; });
@@ -2047,6 +2210,8 @@ function mergeFieldHTML(p, cardIndex, propIndex) {
       '<textarea rows="' + (p.value.includes('\n') || p.name.includes('NOTE') ? 3 : compact && !['N', 'ADR', 'ORG'].includes(p.name) ? 1 : 2) +
       '" class="merge-value"' + attrs + ' aria-label="' + esc(label) + '"' +
       (hint ? ' aria-describedby="merge-hint-' + key + '"' : '') + '>\n' + esc(p.value) + '</textarea>') +
+    (compact && isLabeledProp(p) ? '<label class="merge-variant-control" hidden><input type="checkbox" class="merge-variant-choice"' +
+      attrs + '>' + esc(t('merge_use_metadata')) + '</label>' : '') +
     (isLabeledProp(p) ? '<div class="merge-meta-row"><label class="merge-type-label">' + esc(compact ? 'TYPE' : t('edit_types')) +
       '<input type="text" class="merge-types"' + attrs + ' value="' + esc((p.params.TYPE || []).join(', ')) +
       '" aria-label="' + esc(t('edit_types') + ' · ' + p.name) + '"></label>' +
@@ -2057,7 +2222,7 @@ function mergeFieldHTML(p, cardIndex, propIndex) {
 }
 
 function updateMergePreview() {
-  const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey);
+  const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey, state.preferredVariants);
   const entryHTML = e => '<dt>' + esc(mergePropertyLabel(e.prop)) + '</dt><dd>' +
     (e.prop.name === 'PHOTO' ? photoValueHTML(e.prop) : esc(mergeValueText(e.prop))) + '</dd><dd class="merge-source">' +
     esc(e.cardIndex === null ? t('merge_generated') : e.contributors ?
@@ -2071,13 +2236,17 @@ function updateMergePreview() {
   document.getElementById('merge-output-fields').innerHTML =
     '<dl><dt>VERSION</dt><dd>3.0</dd>' +
     resolved.contact.props.map(p => entryHTML(byProp.get(p))).join('') + '</dl>';
-  refreshDraftRows(resolved.statuses);
+  refreshDraftRows(resolved.statuses, resolved.entries);
   updatePhotoChoices(resolved.entries);
-  const consolidated = resolved.entries.filter(e => e.types && e.types.length && e.contributors.length > 1);
+  const consolidated = resolved.entries.filter(e => e.contributors && e.contributors.length > 1 &&
+    (e.types.length || e.metadataVariants.length > 1));
   const panel = document.getElementById('merge-label-preview');
   panel.hidden = !consolidated.length;
-  panel.innerHTML = consolidated.length ? '<h3>' + esc(t('merge_labels')) + '</h3>' + consolidated.map(e =>
+  panel.innerHTML = consolidated.length ? '<h3>' + esc(t('merge_labels')) + '</h3>' +
+    (consolidated.some(e => e.metadataVariants.length > 1) ? '<p class="merge-help">' + esc(t('merge_metadata_hint')) + '</p>' : '') +
+    consolidated.map(e =>
     '<div class="merge-label-result"><strong>' + esc(e.prop.name + ' · ' + e.prop.value) + '</strong>' +
+    '<button type="button" class="small merge-omit-copies" data-label-key="' + esc(e.labelKey) + '">' + esc(t('merge_omit_copies')) + '</button>' +
     '<div class="merge-help">' + esc(Array.from(new Set(e.contributors.map(c => mergeCardLabel(c.cardIndex)))).join(' · ')) + '</div>' +
     '<div class="merge-label-options">' + e.types.map(type => '<label><input type="checkbox" class="merge-label-choice" data-label-key="' +
       esc(e.labelKey) + '" value="' + esc(type.toUpperCase()) + '"' +
@@ -2094,6 +2263,7 @@ function openInteractiveMerge(gid, trigger) {
   state.editorMode = 'merge';
   state.preferredPhotoKey = null;
   state.omittedTypes = new Map();
+  state.preferredVariants = new Map();
   state.mergeTrigger = trigger;
   const modal = document.getElementById('modal');
   modal.innerHTML = '<div class="modal-box merge-modal"><h2 id="merge-title" tabindex="-1">' + esc(t('merge_title')) +
@@ -2113,7 +2283,7 @@ function openInteractiveMerge(gid, trigger) {
 
 function commitInteractiveMerge() {
   if (!state.mergeDraft) return;
-  const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey);
+  const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey, state.preferredVariants);
   if (!resolved.valid) return;
   const ids = new Set(state.mergeDraft.map(c => c.id));
   const originals = activeContacts().filter(c => ids.has(c.id));
@@ -2133,7 +2303,7 @@ function commitInteractiveMerge() {
 
 function hasUnsavedDraft() {
   return !!state.mergeDraft && state.editorInitial !==
-    editorSnapshot(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey, state.editorMode);
+    editorSnapshot(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey, state.editorMode, state.preferredVariants);
 }
 
 function closeModal(saved = false) {
@@ -2150,6 +2320,7 @@ function closeModal(saved = false) {
     state.editorMode = null;
     state.editorInitial = null;
     state.omittedTypes = new Map();
+    state.preferredVariants = new Map();
     state.preferredPhotoKey = null;
     state.mergeTrigger = null;
     if (trigger && trigger.isConnected) trigger.focus();

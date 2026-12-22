@@ -518,6 +518,33 @@ ok('CSV limitation notice when labels or photos exist', V.csvOmitsLabelsOrPhotos
 ok('no CSV limitations notice for technical metadata alone', !V.csvOmitsLabelsOrPhotos([technical]));
 ok('no CSV notice for trashed cards', !V.csvOmitsLabelsOrPhotos([Object.assign({}, imageA, {trashed:true})]));
 
+console.log('== Stable merge column ordering ==');
+const sourceCards = [
+  Object.assign({}, alignedA, {id:'c10', sourceFiles:['phone.vcf']}),
+  Object.assign({}, alignedB, {id:'c2', sourceFiles:['cloud.vcf']}),
+  Object.assign({}, alignedC, {id:'c3', sourceFiles:['current.vcf']}),
+  Object.assign({}, alignedA, {id:'c4', sourceFiles:['phone.vcf']}),
+  Object.assign({}, alignedB, {id:'c5', sourceFiles:[]}),
+  Object.assign({}, alignedC, {id:'c6', sourceFiles:['phone.vcf', 'cloud.vcf']})
+];
+const columnIds = list => {
+  const d = V.createMergeDraft(list);
+  return V.mergeColumnOrder(d).map(i => d[i].id);
+};
+eq('known source filename order, stable same-source tie and unknown last', columnIds(sourceCards),
+  ['c2','c6','c3','c4','c10','c5']);
+eq('changing primary and input order cannot change displayed source order',
+  columnIds(sourceCards.slice().reverse()), columnIds(sourceCards));
+eq('only present sources shown in the same relative order',
+  columnIds([sourceCards[0],sourceCards[2],sourceCards[4]]), ['c3','c10','c5']);
+const originalSourceDraft = V.createMergeDraft(sourceCards.slice(0, 3));
+V.mergeColumnOrder(originalSourceDraft);
+eq('column sorting never mutates primary-ordered draft', originalSourceDraft.map(c=>c.id), ['c10','c2','c3']);
+const equalCounts = V.createMergeDraft(sourceCards.slice(0, 2));
+V.mergeColumnOrder(equalCounts);
+eq('primary breaks tied names independent of source display order',
+  V.getValues(V.resolveInteractiveMerge(equalCounts).contact, 'FN'), ['Old Name']);
+
 console.log('== Explicit HTML notes ==');
 const exchangeBlank = '<html>\n<head>\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8">\n' +
   '<meta name="Generator" content="Microsoft Exchange Server">\n<!-- converted from rtf -->\n' +

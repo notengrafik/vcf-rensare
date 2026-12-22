@@ -137,7 +137,7 @@ eq('båda telefonerna med', mPhones.indexOf('0701234567') !== -1 && mPhones.inde
 eq('epost dedup', mEmails.length, 1);
 eq('epost normaliserad', mEmails[0], 'anna@example.se');
 eq('primärt namn behålls', V.contactName(m), 'Anna Andersson');
-eq('N syntetiseras från FN', V.getValues(m, 'N')[0], 'Andersson;Anna');
+eq('N syntetiseras från FN', V.getValues(m, 'N')[0], 'Andersson;Anna;;;');
 ok('inget dubblett-TEL', m.props.filter(p => p.name === 'TEL').length === 2);
 ok('ORG inte duplicerad', m.props.filter(p => p.name === 'ORG').length === 1);
 
@@ -236,6 +236,75 @@ ok('missing FN and N can be entered', noNames[0].props.some(p => p.name === 'FN'
 noNames[0].props.find(p => p.name === 'FN').value = 'New contact';
 eq('newly entered name selected', V.contactName(V.resolveInteractiveMerge(noNames).contact), 'New contact');
 
+console.log('== Label consolidation and non-destructive editing ==');
+const labeledCard = (lines, source) => V.parseVCF(['BEGIN:VCARD', 'VERSION:3.0', 'FN:Same Contact', ...lines, 'END:VCARD'].join('\r\n'), source)[0];
+const labelA = labeledCard([
+  'TEL;TYPE=HOME,CELL:+49 151 23456789', 'EMAIL;TYPE=HOME:user@example.net',
+  'ADR;TYPE=HOME:;;Street;City;;;DE',
+  'item1.TEL;TYPE=HOME:333333333', 'item1.X-ABLabel:Emergency',
+  'item2.EMAIL;TYPE=HOME:custom@example.net', 'item2.X-ABLabel:Personal',
+  'TEL;TYPE=WORK:tel:+4915123456789;ext=12', 'TEL;TYPE=HOME:015123456789',
+  'TEL;TYPE=HOME;PREF=1:555555555', 'X-OTHER:Keep'
+], 'a.vcf');
+const labelB = labeledCard([
+  'TEL;TYPE=WORK,VOICE:004915123456789', 'EMAIL;TYPE=WORK,PREF:user@EXAMPLE.NET',
+  'ADR;TYPE=WORK:;;Street;City;;;DE',
+  'item9.TEL;TYPE=WORK:333333333', 'item9.X-ABLabel:Emergency',
+  'item2.EMAIL;TYPE=WORK:custom@example.net', 'item2.X-ABLabel:Direct',
+  'TEL;TYPE=HOME:tel:+4915123456789;ext=34', 'TEL;TYPE=HOME;PREF=2:555555555'
+], 'b.vcf');
+const labelSnapshot = JSON.stringify([labelA, labelB]);
+const labelDraft = V.createMergeDraft([labelA, labelB]);
+let labelResolved = V.resolveInteractiveMerge(labelDraft);
+const findLabelProp = (c, name, value) => V.getProps(c, name).find(p => p.value === value);
+eq('all standard phone labels combined without treating HOME/WORK specially',
+  findLabelProp(labelResolved.contact, 'TEL', '+49 151 23456789').params.TYPE, ['HOME', 'CELL', 'WORK', 'VOICE']);
+eq('email labels and preference combined',
+  findLabelProp(labelResolved.contact, 'EMAIL', 'user@example.net').params.TYPE, ['HOME', 'WORK', 'PREF']);
+eq('address labels combined', V.getProps(labelResolved.contact, 'ADR')[0].params.TYPE, ['HOME', 'WORK']);
+eq('equivalent grouped contact field and identical custom label consolidated',
+  V.getProps(labelResolved.contact, 'TEL').filter(p => p.value === '333333333').map(p => p.params.TYPE), [['HOME', 'WORK']]);
+eq('custom labels with differing names kept separately',
+  V.getProps(labelResolved.contact, 'EMAIL').filter(p => p.value === 'custom@example.net').map(p =>
+    V.getProps(labelResolved.contact, 'X-ABLABEL').find(label => label.group === p.group).value), ['Personal', 'Direct']);
+ok('different extensions not collapsed', V.contactPhones(labelResolved.contact).includes('tel:+4915123456789;ext=12') &&
+  V.contactPhones(labelResolved.contact).includes('tel:+4915123456789;ext=34'));
+ok('national/international equivalence not assumed', V.contactPhones(labelResolved.contact).includes('015123456789'));
+eq('conflicting extra parameters kept separately', V.getProps(labelResolved.contact, 'TEL').filter(p => p.value === '555555555').map(p => p.params.PREF), [['1'], ['2']]);
+const consolidated = labelResolved.entries.find(e => e.prop.name === 'TEL' && e.prop.value === '+49 151 23456789');
+eq('both sources recorded in live consolidation', consolidated.contributors.length, 2);
+const omit = new Map([[consolidated.labelKey, new Set(['HOME', 'WORK'])]]);
+eq('labels can be individually omitted in final preview', findLabelProp(V.resolveInteractiveMerge(labelDraft, omit).contact,
+  'TEL', '+49 151 23456789').params.TYPE, ['CELL', 'VOICE']);
+eq('unchecking result labels does not change original drafts', findLabelProp(labelDraft[0], 'TEL', '+49 151 23456789').params.TYPE, ['HOME', 'CELL']);
+const plainAndGrouped = V.mergeContacts([labeledCard(['TEL;TYPE=HOME:777777777']), labeledCard(['item1.TEL;TYPE=WORK:777777777', 'item1.X-ABLabel:Emergency'])]);
+eq('plain and sole custom association consolidated', V.getProps(plainAndGrouped, 'TEL').length, 1);
+eq('sole custom association preserved', getLabel(plainAndGrouped, V.getProps(plainAndGrouped, 'TEL')[0].group), 'Emergency');
+eq('plain and grouped TYPE labels preserved', V.getProps(plainAndGrouped, 'TEL')[0].params.TYPE, ['HOME', 'WORK']);
+eq('quick merge uses same label consolidation', findLabelProp(V.mergeContacts([labelA, labelB]), 'TEL', '+49 151 23456789').params.TYPE,
+  ['HOME', 'CELL', 'WORK', 'VOICE']);
+eq('merge keeps inputs intact', JSON.stringify([labelA, labelB]), labelSnapshot);
+eq('labels survive export/reimport', findLabelProp(V.parseVCF(V.serializeVCF([labelResolved.contact]))[0],
+  'TEL', '+49 151 23456789').params.TYPE, ['HOME', 'CELL', 'WORK', 'VOICE']);
+const editDraft = V.createEditDraft(labelA);
+eq('unchanged normal editor preserves every property', V.serializeVCF([{props: V.editDraftProps(editDraft)}]), V.serializeVCF([labelA]));
+const editPhone = editDraft.props.find(p => p.value === '333333333');
+editPhone.value = '333333334';
+editPhone.params.TYPE.push('WORK');
+const editCopy = {props: V.editDraftProps(editDraft)};
+eq('normal editor retains group and edited type', findLabelProp(editCopy, 'TEL', '333333334').params.TYPE, ['HOME', 'WORK']);
+eq('normal editor retains corresponding custom label', getLabel(editCopy, editPhone.group), 'Emergency');
+function getLabel(c, group) { return V.getProps(c, 'X-ABLABEL').find(p => p.group === group)?.value; }
+editPhone.included = false;
+eq('omitted phone removes only its associated label', getLabel({props: V.editDraftProps(editDraft)}, editPhone.group), undefined);
+eq('other grouped label unchanged', getLabel({props: V.editDraftProps(editDraft)}, 'ITEM2'), 'Personal');
+const newLabelIndex = editDraft.props.findIndex(p => p.value === '+49 151 23456789');
+ok('custom label can be added to ungrouped field', V.addCustomLabel(editDraft, newLabelIndex));
+const custom = editDraft.props[editDraft.props.length - 1];
+custom.value = 'New label';
+eq('new custom label exported with correct field', getLabel(V.parseVCF(V.serializeVCF([{props: V.editDraftProps(editDraft)}]))[0], editDraft.props[newLabelIndex].group), 'New label');
+eq('normal editor does not mutate imported cards before saving', JSON.stringify([labelA, labelB]), labelSnapshot);
+
 console.log('== Serialisering ==');
 const out = V.serializeVCF([m, b]);
 ok('innehåller BEGIN/END', out.indexOf('BEGIN:VCARD') !== -1 && out.indexOf('END:VCARD') !== -1);
@@ -245,7 +314,7 @@ const reparsed = V.parseVCF(out);
 eq('roundtrip: antal kontakter', reparsed.length, 2);
 eq('roundtrip: namn', V.contactName(reparsed[0]), 'Anna Andersson');
 eq('roundtrip: telefoner', V.contactPhones(reparsed[0]).length, 2);
-eq('roundtrip: syntetiserat N', V.getValues(reparsed[0], 'N')[0], 'Andersson;Anna');
+eq('roundtrip: syntetiserat N', V.getValues(reparsed[0], 'N')[0], 'Andersson;Anna;;;');
 
 console.log('== Serialisering: strukturerade fält, vikning, specialtecken ==');
 const out1 = V.serializeVCF([cards1[0]]);

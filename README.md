@@ -41,7 +41,7 @@ Allt körs fortfarande 100 % lokalt i besökarens webbläsare – sidan servar b
 
 ## Interactive merge (English)
 
-In **Suggested duplicates**, choose at least two cards and the primary card. Click **Merge selected interactively**. Compare their source filenames and individual fields, uncheck outdated values, and edit text values without replacing their parameters. The preview shows the selected FN (formatted name) and N (structured name), including an automatically generated name if one is missing. Both names and UID use the first remaining non-empty value of each property independently; check that FN and N agree. Expand **All fields to be exported** to review the full result. Binary values can be kept or omitted, not edited. Cancel leaves all contacts unchanged; confirming creates a new contact and moves all originals to Trash.
+In **Suggested duplicates**, choose at least two cards and the primary card. Click **Merge selected interactively**. Compare their source filenames and individual fields, uncheck outdated values, and edit text values without replacing their parameters. The preview shows the selected FN (formatted name) and N (structured name), including an automatically generated name if one is missing. Both names and UID use the first remaining non-empty value of each property independently; check that FN and N agree. Expand **All fields to be exported** to review the full result. For matching phone numbers, email addresses and structured addresses, standard TYPE labels are combined. Remove unwanted labels in the consolidation preview, or edit TYPE labels and custom label values on individual cards. Distinct custom labels or incompatible parameters remain separate. National/international phone numbers are not assumed equivalent; extensions are compared separately. Binary values can be kept or omitted, not edited. Cancel leaves all contacts unchanged; confirming creates a new contact and moves all originals to Trash.
 
 The filename is session-only metadata and does not appear in VCF or CSV. For a merged card it lists all selected source files, not individual field origins. VCF export still uses vCard 3.0 and omits REV and PRODID; it is not guaranteed to be lossless. Keep the original files.
 
@@ -49,7 +49,7 @@ The filename is session-only metadata and does not appear in VCF or CSV. For a m
 
 - Parser för vCard 2.1, 3.0 och 4.0 (vikta rader, quoted-printable, grupperade fält som `item1.TEL`, base64-fält som foton)
 - Dubblettsökning med normalisering: `+46 70 123 45 67` = `0701234567` = `00461701234567`, e-post utan skiftläge, namn utan diakriter (`Åsa` = `Asa`)
-- Snabb sammanslagning eller interaktiv sammanslagning med förhandsvisning, redigering och val av varje fält. Interaktiv sammanslagning tar bara bort exakt identiska fält (utöver namn, UID och exportmetadata), bevarar olika binära värden och skiljer på grupper från olika kort.
+- Snabb sammanslagning eller interaktiv sammanslagning med förhandsvisning, redigering och val av varje fält. Sammanslagning kombinerar TYPE-etiketter för matchande telefonnummer, e-postadresser och adresser, bevarar olika anpassade etiketter och binära värden samt skiljer på grupper från olika kort.
 - Källfilens namn visas för varje kontakt. Sammanslagna kontakter visar alla bidragande filnamn. Informationen stannar i webbläsaren och exporteras inte.
 - Redigering av namn, telefoner, e-post, organisation, titel och anteckningar
 - Papperskorg – vid interaktiv sammanslagning sparas alla original där; vid snabb sammanslagning ersätts det primära kortet av resultatet och övriga original flyttas dit.
@@ -57,7 +57,7 @@ The filename is session-only metadata and does not appear in VCF or CSV. For a m
 
 ## Säkerhetstips
 
-Exporten normaliseras till vCard 3.0 och utelämnar REV och PRODID. Snabbredigering av en kontakt kan ta bort parametrar från de redigerade fälten (t.ex. telefonens typ). CSV innehåller bara ett urval av fälten. Fullständig konvertering mellan alla vCard-versioner och äldre teckenkodningar stöds inte.
+Exporten normaliseras till vCard 3.0 och utelämnar REV och PRODID. Redigering av ett fält bevarar dess parametrar och gruppkopplingar om de inte ändras uttryckligen. CSV innehåller bara ett urval av fälten. Fullständig konvertering mellan alla vCard-versioner och äldre teckenkodningar stöds inte.
 
 Spara alltid en säkerhetskopia av din ursprungliga `.vcf` innan du städar – även om verktyget bara arbetar i papperskorgen.
 

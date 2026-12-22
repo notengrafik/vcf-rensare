@@ -291,6 +291,7 @@ const I18N = {
     merge_originals: 'Alla ursprungliga kort flyttas oförändrade till papperskorgen. Ett nytt kort skapas.',
     merge_complete: 'Slog ihop {0} kort. Alla original finns i papperskorgen.',
     merge_stale: 'Kontakterna har ändrats. Öppna sammanslagningen på nytt.',
+    discard_changes: 'Du har osparade ändringar. Vill du stänga och förlora dem?',
     dismiss_group: 'Avfärda – inte dubbletter',
     trash_empty: 'Papperskorgen är tom.',
     trash_info: '{0} kontakter i papperskorgen – de exporteras inte.',
@@ -423,6 +424,7 @@ const I18N = {
     merge_originals: 'All original cards are moved to Trash unchanged. A new card is created.',
     merge_complete: 'Merged {0} cards. All originals are in Trash.',
     merge_stale: 'The contacts have changed. Reopen the merge editor.',
+    discard_changes: 'You have unsaved changes. Close and discard them?',
     dismiss_group: 'Dismiss – not duplicates',
     trash_empty: 'Trash is empty.',
     trash_info: '{0} contacts in trash – they are not exported.',
@@ -1386,6 +1388,25 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey) {
   };
 }
 
+// Compare actual draft choices rather than just tracking input events: opening
+// a dialog, inspecting a preview or changing a choice back is not an edit.
+function editorSnapshot(draft, omittedTypes, preferredPhotoKey, mode) {
+  const omitted = Array.from(omittedTypes || [])
+    .filter(([, values]) => values.size)
+    .map(([key, values]) => [key, Array.from(values).sort()])
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  let preferred = null;
+  if (preferredPhotoKey) {
+    const entries = mode === 'merge' ? resolveInteractiveMerge(draft, omittedTypes).entries :
+      draft[0].props.map((prop, propIndex) => ({ prop, propIndex, cardIndex: 0 }))
+        .filter(e => e.prop.included);
+    const photos = entries.filter(e => e.prop.name === 'PHOTO');
+    // Choosing the original first photo (or a now-omitted photo) is a no-op.
+    if (photos.slice(1).some(e => photoEntryKey(e) === preferredPhotoKey)) preferred = preferredPhotoKey;
+  }
+  return JSON.stringify([draft, omitted, preferred]);
+}
+
 function serializeProp(p) {
   if (p.name === 'PHOTO') p = photoForExport(p);
   let s = (p.group ? p.group + '.' : '') + p.name;
@@ -1501,7 +1522,7 @@ function csvOmitsLabelsOrPhotos(contacts) {
 
 const api = {
   parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts,
-  createMergeDraft, resolveInteractiveMerge, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, createEditDraft, editDraftProps, addCustomLabel,
+  createMergeDraft, resolveInteractiveMerge, editorSnapshot, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, createEditDraft, editDraftProps, addCustomLabel,
   photoInfo, photoThumbnailSource, hasNameConflict, canAutoMergeGroup,
   multiplePhotoContacts, csvOmitsLabelsOrPhotos,
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
@@ -1523,6 +1544,7 @@ const state = {
   selected: new Set(),
   mergeDraft: null,
   editorMode: null,
+  editorInitial: null,
   omittedTypes: new Map(),
   preferredPhotoKey: null,
   mergeTrigger: null
@@ -1882,12 +1904,13 @@ function saveEdit(cid) {
   const c = state.contacts.find(x => x.id === cid);
   if (!c || state.editorMode !== 'edit') return;
   c.props = editDraftProps(state.mergeDraft[0], state.preferredPhotoKey);
-  closeModal();
+  closeModal(true);
   recompute();
   toast(t('toast_updated'));
 }
 
 function showDraftDialog(modal) {
+  state.editorInitial = editorSnapshot(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey, state.editorMode);
   modal.setAttribute('aria-labelledby', 'merge-title');
   modal.classList.add('open');
   document.querySelectorAll('header, main, footer').forEach(el => { el.inert = true; });
@@ -2062,12 +2085,18 @@ function commitInteractiveMerge() {
   const merged = Object.assign({ id: 'c' + (++contactSeq) }, resolved.contact);
   originals.forEach(c => { c.trashed = true; state.selected.delete(c.id); });
   state.contacts.push(merged);
-  closeModal();
+  closeModal(true);
   recompute();
   toast(t('merge_complete', originals.length));
 }
 
-function closeModal() {
+function hasUnsavedDraft() {
+  return !!state.mergeDraft && state.editorInitial !==
+    editorSnapshot(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey, state.editorMode);
+}
+
+function closeModal(saved = false) {
+  if (!saved && hasUnsavedDraft() && !window.confirm(t('discard_changes'))) return;
   const modal = document.getElementById('modal');
   modal.classList.remove('open');
   modal.innerHTML = '';
@@ -2077,6 +2106,7 @@ function closeModal() {
     const trigger = state.mergeTrigger;
     state.mergeDraft = null;
     state.editorMode = null;
+    state.editorInitial = null;
     state.omittedTypes = new Map();
     state.preferredPhotoKey = null;
     state.mergeTrigger = null;
@@ -2309,6 +2339,12 @@ function initUI() {
   });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') closeModal();
+  });
+  // Browsers show their own generic confirmation for reload/navigation.
+  window.addEventListener('beforeunload', e => {
+    if (!hasUnsavedDraft()) return;
+    e.preventDefault();
+    e.returnValue = '';
   });
 }
 

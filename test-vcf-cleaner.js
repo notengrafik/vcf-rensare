@@ -553,6 +553,35 @@ for (const meaningful of ['<img src="https://invalid/image.png">', '<a href="x">
 ok('conflicting explicit format parameters preserved', !V.isEmptyHTMLNote({name:'NOTE', params:{FMTTYPE:['text/html'], MEDIATYPE:['text/plain']}, value:'<p></p>'}));
 ok('binary HTML extension preserved', !V.isEmptyHTMLNote({name:'NOTE', params:{FMTTYPE:['text/html']}, value:'', binary:true}));
 
+console.log('== Unsaved draft detection ==');
+const dirtyDraft = V.createMergeDraft([imageA, imageB]);
+const excludedTypes = new Map();
+const snap = () => V.editorSnapshot(dirtyDraft, excludedTypes, null, 'merge');
+const initial = snap();
+eq('new merge draft is clean', snap(), initial);
+const dirtyIndex = dirtyDraft[0].props.findIndex(p => p.name === 'FN');
+const initialName = dirtyDraft[0].props[dirtyIndex].value;
+dirtyDraft[0].props[dirtyIndex].value = 'Edited';
+ok('name text edit makes draft dirty', snap() !== initial);
+dirtyDraft[0].props[dirtyIndex].value = initialName;
+eq('restoring edited text makes draft clean again', snap(), initial);
+const firstPhoto = V.resolveInteractiveMerge(dirtyDraft).entries.find(e => e.prop.name === 'PHOTO');
+const photos = V.resolveInteractiveMerge(dirtyDraft).entries.filter(e => e.prop.name === 'PHOTO');
+eq('choosing original first photo is not an edit', V.editorSnapshot(dirtyDraft, excludedTypes, firstPhoto.cardIndex + ':' + firstPhoto.propIndex, 'merge'), initial);
+ok('choosing a different first photo is an edit', V.editorSnapshot(dirtyDraft, excludedTypes, photos[1].cardIndex + ':' + photos[1].propIndex, 'merge') !== initial);
+V.setMergeFieldIncluded(dirtyDraft, firstPhoto.cardIndex, firstPhoto.propIndex, false);
+ok('linked deselection is an edit', snap() !== initial);
+V.setMergeFieldIncluded(dirtyDraft, firstPhoto.cardIndex, firstPhoto.propIndex, true);
+eq('reversing linked deselection is clean again', snap(), initial);
+excludedTypes.set('0:1|1:2', new Set(['HOME']));
+ok('excluded consolidated TYPE label counts as edit', snap() !== initial);
+excludedTypes.get('0:1|1:2').clear();
+eq('restoring label choice makes draft clean again', snap(), initial);
+const ordinaryDraft = [V.createEditDraft(imageA)];
+const ordinaryInitial = V.editorSnapshot(ordinaryDraft, new Map(), null, 'edit');
+ordinaryDraft[0].props.push({group:null,name:'NOTE',params:{},value:'',binary:false,included:true});
+ok('new field in ordinary editor counts as edit', V.editorSnapshot(ordinaryDraft, new Map(), null, 'edit') !== ordinaryInitial);
+
 console.log('== Serialisering ==');
 const out = V.serializeVCF([m, b]);
 ok('innehåller BEGIN/END', out.indexOf('BEGIN:VCARD') !== -1 && out.indexOf('END:VCARD') !== -1);

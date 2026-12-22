@@ -253,6 +253,10 @@ const I18N = {
     photo_first: 'Första fotot i exporten',
     photo_order_help: 'Alla markerade foton behålls. Vissa adressböcker använder bara det första fotot.',
     photo_number: 'Foto {0}',
+    merge_review_count: '{0} grupper med hög säkerhet har olika namn och lämnas för granskning.',
+    merge_review_names: 'Olika namn – granska gärna interaktivt.',
+    toast_vcf_photos: 'VCF nedladdad – {0} kontakter. {1} har flera foton; vissa adressböcker använder bara det första.',
+    toast_csv_limited: 'CSV nedladdad – {0} kontakter. Etiketter och foton ingår inte; använd VCF för att behålla dem.',
     merge_empty: 'Tomt värde',
     merge_binary: 'Binärt fält ({0} tecken) – kan behållas eller utelämnas',
     merge_commit: 'Slå ihop kontakter',
@@ -381,6 +385,10 @@ const I18N = {
     photo_first: 'First photo in export',
     photo_order_help: 'All retained photos are exported. Some address books use only the first photo.',
     photo_number: 'Photo {0}',
+    merge_review_count: '{0} high-confidence groups have different names and are left for review.',
+    merge_review_names: 'Different names – consider interactive review.',
+    toast_vcf_photos: 'VCF downloaded – {0} contacts. {1} have multiple photos; some address books use only the first.',
+    toast_csv_limited: 'CSV downloaded – {0} contacts. Labels and photos are not included; use VCF to retain them.',
     merge_empty: 'Empty value',
     merge_binary: 'Binary field ({0} characters) – keep or omit',
     merge_commit: 'Merge contacts',
@@ -1198,10 +1206,45 @@ function serializeCSV(contacts) {
   return rows.map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
 
+// Name conflicts are the one meaningful field-selection risk that remains in
+// unattended merges. Do not flag UID/REV/PRODID or mere name capitalization.
+function hasNameConflict(list) {
+  const clean = value => value.trim().replace(/\s+/g, ' ').toLowerCase();
+  const formatted = new Set();
+  const structured = new Set();
+  list.forEach(c => {
+    const fns = getValues(c, 'FN').map(clean).filter(Boolean);
+    const ns = getValues(c, 'N').map(value => splitUnescaped(value, ';').map(part => clean(unescapeText(part))))
+      .filter(parts => parts.some(Boolean));
+    fns.forEach(fn => formatted.add(fn));
+    ns.forEach(parts => {
+      // Ignore missing trailing empty components.
+      while (parts.length && !parts[parts.length - 1]) parts.pop();
+      structured.add(JSON.stringify(parts));
+      if (!fns.length) formatted.add([parts[3], parts[1], parts[2], parts[0], parts[4]].filter(Boolean).join(' '));
+    });
+  });
+  return formatted.size > 1 || structured.size > 1;
+}
+
+function canAutoMergeGroup(g) {
+  return g.confidence === 'high' && !hasNameConflict(g.contacts);
+}
+
+function multiplePhotoContacts(contacts) {
+  return contacts.filter(c => !c.trashed && getProps(c, 'PHOTO').length > 1).length;
+}
+
+function csvOmitsLabelsOrPhotos(contacts) {
+  return contacts.some(c => !c.trashed && c.props.some(p => p.name === 'PHOTO' ||
+    GROUP_LABEL_PROPS.includes(p.name) || (isLabeledProp(p) && ((p.params.TYPE || []).length || (p.params.PREF || []).length))));
+}
+
 const api = {
   parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts,
   createMergeDraft, resolveInteractiveMerge, createEditDraft, editDraftProps, addCustomLabel,
-  photoInfo, photoThumbnailSource,
+  photoInfo, photoThumbnailSource, hasNameConflict, canAutoMergeGroup,
+  multiplePhotoContacts, csvOmitsLabelsOrPhotos,
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
   normPhone, phoneKey, normName, normEmail, stripDiacritics, unescapeText, escapeText,
   getValues, getProps, pairScore, contactKey, t, I18N,
@@ -1366,8 +1409,10 @@ function renderDupes() {
     view.innerHTML = '<div class="panel"><div class="empty">' + esc(t('dupes_none')) + '</div></div>';
     return;
   }
-  const safeCount = state.groups.filter(g => g.confidence === 'high').length;
+  const safeCount = state.groups.filter(canAutoMergeGroup).length;
+  const reviewCount = state.groups.filter(g => g.confidence === 'high').length - safeCount;
   let html = '';
+  if (reviewCount) html += '<p class="merge-help">' + esc(t('merge_review_count', reviewCount)) + '</p>';
   if (safeCount) {
     html += '<div class="toolbar" style="margin-top:0"><span class="stats">' + esc(t('safe_found', safeCount)) + '</span>' +
       '<button class="primary" data-action="merge-safe">' + esc(t('merge_safe', safeCount)) + '</button></div>';
@@ -1404,6 +1449,7 @@ function renderDupes() {
       '<button class="primary" data-action="merge-group" data-gid="' + esc(g.id) + '">' + esc(t('merge_selected', g.contacts.length)) + '</button>' +
       '<button data-action="merge-group-interactive" data-gid="' + esc(g.id) + '">' + esc(t('merge_interactive')) + '</button>' +
       '<button data-action="dismiss-group" data-gid="' + esc(g.id) + '">' + esc(t('dismiss_group')) + '</button>' +
+      (hasNameConflict(g.contacts) ? '<span class="merge-help">' + esc(t('merge_review_names')) + '</span>' : '') +
       '</div></div>';
   }
   view.innerHTML = html;
@@ -1623,7 +1669,7 @@ function mergeFieldHTML(p, cardIndex, propIndex) {
   const readonly = WRITE_SKIP.includes(p.name);
   const hint = { N: 'merge_n_hint', ADR: 'merge_adr_hint', ORG: 'merge_org_hint' }[p.name];
   const attrs = ' data-merge-card="' + cardIndex + '" data-merge-prop="' + propIndex + '"';
-  return '<div class="merge-field" id="merge-field-' + key + '">' +
+  return '<div class="merge-field" id="merge-field-' + key + '"' + (readonly ? ' hidden' : '') + '>' +
     (readonly ? '<strong class="merge-field-label">' + esc(label) + '</strong>' :
       '<label class="merge-keep"><input type="checkbox" class="merge-include"' + attrs +
       (p.included ? ' checked' : '') + ' aria-label="' + esc(t('merge_keep', label)) + '"><span class="merge-field-label">' + esc(label) + '</span></label>') +
@@ -1650,11 +1696,8 @@ function updateMergePreview() {
       Array.from(new Set(e.contributors.map(c => mergeCardLabel(c.cardIndex)))).join(' · ') :
       mergeCardLabel(e.cardIndex)) + '</dd>';
   const names = ['FN', 'N'].map(name => resolved.entries.find(e => e.prop.name === name)).filter(Boolean);
-  const differentNameSources = names.length === 2 && names.every(e => e.cardIndex !== null) &&
-    names[0].cardIndex !== names[1].cardIndex;
   document.getElementById('merge-name-preview').innerHTML = resolved.valid
-    ? '<dl>' + names.map(entryHTML).join('') + '</dl>' +
-      (differentNameSources ? '<p class="merge-help">' + esc(t('merge_name_sources_differ')) + '</p>' : '')
+    ? '<dl>' + names.map(entryHTML).join('') + '</dl>'
     : '<p>' + esc(t('merge_no_name')) + '</p>';
   const byProp = new Map(resolved.entries.map(e => [e.prop, e]));
   document.getElementById('merge-output-fields').innerHTML =
@@ -1799,7 +1842,7 @@ function mergeGroupById(gid) {
 }
 
 function mergeAllSafe() {
-  const safe = state.groups.filter(g => g.confidence === 'high');
+  const safe = state.groups.filter(canAutoMergeGroup);
   if (!safe.length) { toast(t('toast_no_safe'), true); return; }
   const byId = {};
   state.contacts.forEach(c => { byId[c.id] = c; });
@@ -1924,13 +1967,14 @@ function initUI() {
       const n = activeContacts().length;
       if (!n) { toast(t('toast_nothing_export'), true); return; }
       download(t('filename_vcf'), serializeVCF(state.contacts), 'text/vcard;charset=utf-8');
-      toast(t('toast_vcf_dl', n));
+      const multi = multiplePhotoContacts(state.contacts);
+      toast(multi ? t('toast_vcf_photos', n, multi) : t('toast_vcf_dl', n));
     }
     else if (action === 'export-csv') {
       const n = activeContacts().length;
       if (!n) { toast(t('toast_nothing_export'), true); return; }
       download(t('filename_csv'), serializeCSV(state.contacts), 'text/csv;charset=utf-8');
-      toast(t('toast_csv_dl', n));
+      toast(csvOmitsLabelsOrPhotos(state.contacts) ? t('toast_csv_limited', n) : t('toast_csv_dl', n));
     }
     else if (action === 'close-modal') closeModal();
   });

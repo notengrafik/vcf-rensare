@@ -350,6 +350,23 @@ eq('same photo with conflicting metadata not silently collapsed', V.getProps(V.m
 eq('same decoded bytes with differing base64 spacing/padding deduplicated',
   V.getProps(V.mergeContacts([imageA, labeledCard(['PHOTO;ENCODING=b;TYPE=PNG:' + pngA.replace(/=+$/, '')])]), 'PHOTO').length, 1);
 
+console.log('== Targeted compatibility notices ==');
+ok('different explicit names are left for interactive review', V.hasNameConflict([interactiveA, interactiveB]));
+ok('same names with different capitalization and empty N components do not block auto merge',
+  !V.hasNameConflict([labeledCard(['N:Contact;Same']), labeledCard(['N:CONTACT;SAME;;;'])]));
+ok('different structured names with same FN left for review',
+  V.hasNameConflict([labeledCard(['N:Contact;Same;;;']), labeledCard(['N:Contact;Different;;;'])]));
+ok('safe high confidence group eligible', V.canAutoMergeGroup({confidence:'high', contacts:[labelA, labelB]}));
+ok('high confidence but conflicting names excluded', !V.canAutoMergeGroup({confidence:'high', contacts:[interactiveA, interactiveB]}));
+ok('low confidence group never auto merged', !V.canAutoMergeGroup({confidence:'low', contacts:[labelA, labelB]}));
+const technical = labeledCard(['REV:20200101T000000Z', 'PRODID:app-one', 'UID:123']);
+const technical2 = labeledCard(['REV:20220101T000000Z', 'PRODID:app-two', 'UID:456']);
+ok('technical metadata differences do not trigger name review', V.canAutoMergeGroup({confidence:'high', contacts:[technical, technical2]}));
+eq('multiple photos notice counts only active contacts', V.multiplePhotoContacts([imageA, imageB, Object.assign({}, imageB, {trashed:true})]), 1);
+ok('CSV limitation notice when labels or photos exist', V.csvOmitsLabelsOrPhotos([labelA]) && V.csvOmitsLabelsOrPhotos([imageA]));
+ok('no CSV limitations notice for technical metadata alone', !V.csvOmitsLabelsOrPhotos([technical]));
+ok('no CSV notice for trashed cards', !V.csvOmitsLabelsOrPhotos([Object.assign({}, imageA, {trashed:true})]));
+
 console.log('== Serialisering ==');
 const out = V.serializeVCF([m, b]);
 ok('innehåller BEGIN/END', out.indexOf('BEGIN:VCARD') !== -1 && out.indexOf('END:VCARD') !== -1);

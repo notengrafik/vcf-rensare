@@ -47,6 +47,8 @@ Explicitly HTML-marked NOTE and X-ALT-NOTE properties (FMTTYPE or MEDIATYPE) tha
 
 Genuinely empty values, including whitespace-only entries and entirely empty structured fields, are treated as absent in merge/edit dialogs and cleaned VCF/CSV export. While editing, clearing a value leaves the input available for correction but the empty field is not exported. Meaningful parameters (such as an address's LABEL, GEO or TZ, or exporter-specific data) and grouped formatted-address labels are preserved; parameter-only addresses with different actual data are not treated as duplicates. Required FN and N are generated from each other as before when possible; a completely nameless vCard 3.0 export uses structural name placeholders rather than inventing a name. Original imported cards are not changed by opening the editors.
 
+Comparison rows indicate whether all source cards agree, the values agree but labels/parameters differ, or values differ or are missing. Equivalent email and phone values count as the same field despite case or phone punctuation/spacing (including unambiguous national/international matches). Matching fields with the same metadata toggle together; different metadata or standard TYPE labels still remain independent. When equivalent values are consolidated, the export prefers an existing email spelling with fewer uppercase letters, and existing international phone spellings with plausible digit grouping (prefer spaces without guessing country-specific groups). Ties keep the chosen metadata owner's spelling. The chosen spelling is marked in the interactive comparison when source spellings differ, independently of the metadata variant; excluded copies do not supply a spelling.
+
 The filename is session-only metadata and does not appear in VCF or CSV. For a merged card it lists all selected source files, not individual field origins. VCF export still uses vCard 3.0 and omits REV and PRODID; it is not guaranteed to be lossless. Keep the original files.
 
 ## Funktioner
@@ -88,6 +90,7 @@ and replacing the inline `NATIONAL_DIALING_PREFIXES` table and source revision i
 | `exempel-kontakter.vcf` | Exempelfil att prova med – innehåller blandade vCard-versioner och dubbletter |
 | `test-vcf-cleaner.js` | Testsvit för kärnlogiken (parser, dubbletter, sammanslagning, export, i18n) |
 | `test-dialog-scroll.js` | Valfritt webbläsartest för rullning i redigeringsdialoger |
+| `test-field-agreement.js` | Valfritt webbläsartest för jämförelse, länkade val och exportformat |
 
 ## Köra testerna
 
@@ -99,13 +102,14 @@ node test-vcf-cleaner.js
 
 Testsviten extraherar automatiskt JavaScript-kärnan ur `vcf-rensare.html`, så verktyget och testerna kan aldrig gå ur synk.
 
-Optional browser regression test for scroll isolation in the merge and edit dialogs
+Optional browser regression tests for scroll isolation and field agreement in the merge and edit dialogs
 (requires Playwright and Chromium only for the test, not for the tool):
 
 ```bash
 npm install --no-save --no-package-lock playwright
 npx playwright install chromium
 node test-dialog-scroll.js
+node test-field-agreement.js
 ```
 
 ## Licens

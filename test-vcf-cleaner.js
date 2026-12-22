@@ -466,7 +466,7 @@ const resolveMaier = () => V.resolveInteractiveMerge(maierDraft, currentOmit, nu
 const entryByName = (result, name) => result.entries.find(e => e.prop.name === name);
 const initialMaier = resolveMaier();
 const maierEntry = entryByName(initialMaier, 'EMAIL');
-eq('case-insensitive email and different parameters create only one field', V.getValues(initialMaier.contact, 'EMAIL'), ['Maier@example.com']);
+eq('case-insensitive email and different parameters create one field with preferred spelling', V.getValues(initialMaier.contact, 'EMAIL'), ['maier@example.com']);
 eq('richer metadata preferred even when the plain card is primary', maierEntry.prop.params, {TYPE:['work','PREF'],'X-CN':['Vorzimmer Maier']});
 eq('two variants and both contributors recorded', [maierEntry.metadataVariants.length, maierEntry.contributors.length], [2,2]);
 const plainCoord = maierEntry.metadataVariants[1].contributors[0];
@@ -490,7 +490,7 @@ V.chooseMergeVariant(resolveMaier().entries, currentVariants, richCoord.cardInde
 eq('unchecking selected metadata chooses another variant', V.getProps(resolveMaier().contact,'EMAIL')[0].params['X-CN'], undefined);
 V.omitMergeValue(maierDraft, entryByName(resolveMaier(),'EMAIL').contributors);
 eq('omit an equivalent value entirely despite distinct metadata', V.getValues(resolveMaier().contact,'EMAIL'), []);
-eq('quick merge uses same default and merges case variants', V.getValues(V.mergeContacts([maierB, maierA]), 'EMAIL'), ['Maier@example.com']);
+eq('quick merge uses same default and merges case variants', V.getValues(V.mergeContacts([maierB, maierA]), 'EMAIL'), ['maier@example.com']);
 const restoredMaier = V.parseVCF(V.serializeVCF([initialMaier.contact]))[0];
 eq('selected extension and union of standard labels survive VCF roundtrip', V.getProps(restoredMaier,'EMAIL')[0].params, maierEntry.prop.params);
 
@@ -543,6 +543,104 @@ eq('ambiguous national matches remain separate despite different metadata',
 eq('extensions remain separate despite matching base number and conflicting metadata',
   V.getValues(V.mergeContacts([labeledCard(['TEL;X-LABEL=A:tel:+4912345678;ext=1']), labeledCard(['TEL;X-LABEL=B:tel:+4912345678;ext=2'])]), 'TEL'),
   ['tel:+4912345678;ext=1','tel:+4912345678;ext=2']);
+
+console.log('== Source agreement and preferred spelling ==');
+const agreementCards = [
+  labeledCard(['TEL;TYPE=HOME,CELL:+4912345678', 'EMAIL;TYPE=WORK,INTERNET:User@EXAMPLE.com',
+    'item1.EMAIL:Office@Example.com', 'item1.X-ABLABEL:Reception', 'NOTE:Same note', 'TITLE:Manager',
+    'ORG:Example', 'URL:https://example.com']),
+  labeledCard(['TEL;TYPE=cell,home:0123 45678', 'EMAIL;TYPE=internet,work:user@example.COM',
+    'item7.EMAIL:office@example.com', 'item7.X-ABLABEL:Reception', 'NOTE:Same note', 'TITLE:Director',
+    'ORG:Example']),
+  labeledCard(['TEL;TYPE=CELL,HOME:+49 123 45678', 'EMAIL;TYPE=WORK,INTERNET:user@example.com',
+    'item2.EMAIL:office@example.com', 'item2.X-ABLABEL:Old reception', 'NOTE:Same note', 'TITLE:Manager',
+    'ORG:Example'])
+];
+const agreementDraft = V.createMergeDraft(agreementCards);
+const agreementRows = () => V.buildMergeRows(agreementDraft);
+const rowFor = (name, value) => agreementRows().find(r =>
+  r.name === name && r.indices[0] !== null && agreementDraft[0].props[r.indices[0]].value === value);
+const commonMail = rowFor('EMAIL', 'User@EXAMPLE.com');
+const commonPhone = rowFor('TEL', '+4912345678');
+const customMail = rowFor('EMAIL', 'Office@Example.com');
+eq('matching mail ignores capitalization and TYPE order/letter case', commonMail.agreement, 'same');
+eq('matching phone ignores separators and unambiguous dialing prefix', commonPhone.agreement, 'same');
+eq('common note agreed across all three cards', rowFor('NOTE', 'Same note').agreement, 'same');
+eq('different custom group label is a metadata disagreement', customMail.agreement, 'metadata');
+eq('different title is a value disagreement', rowFor('TITLE', 'Manager').agreement, 'different');
+eq('missing URL is a disagreement', rowFor('URL', 'https://example.com').agreement, 'different');
+eq('same formatted name agreed across all cards', rowFor('FN', 'Same Contact').agreement, 'same');
+eq('missing structured name placeholders are not agreements', agreementRows().find(r => r.name === 'N').agreement, 'different');
+const agreementResolved = () => V.resolveInteractiveMerge(agreementDraft);
+eq('best existing mail spelling and best spaced international phone spelling exported',
+  [V.getValues(agreementResolved().contact, 'EMAIL'), V.getValues(agreementResolved().contact, 'TEL')],
+  [['user@example.com','office@example.com'],['+49 123 45678']]);
+eq('formatting-only copy reported as equivalent, not a label change',
+  agreementResolved().statuses[1][commonPhone.indices[1]], 'merge_duplicate');
+for (const row of [commonMail, commonPhone]) {
+  V.setMergeFieldIncluded(agreementDraft, 1, row.indices[1], false);
+  ok('formatting-only copies toggle off together: ' + row.name, row.indices.every((j, i) => !agreementDraft[i].props[j].included));
+  eq('source agreement stays the same when all copies omitted: ' + row.name,
+    agreementRows().find(r => r.name === row.name && r.indices[0] === row.indices[0]).agreement, 'same');
+  V.setMergeFieldIncluded(agreementDraft, 2, row.indices[2], true);
+  ok('formatting-only copies toggle on together: ' + row.name, row.indices.every((j, i) => agreementDraft[i].props[j].included));
+}
+V.setMergeFieldIncluded(agreementDraft, 0, customMail.indices[0], false);
+eq('normalized group-local values toggle only the same metadata',
+  customMail.indices.map((j, i) => agreementDraft[i].props[j].included), [false,false,true]);
+V.setMergeFieldIncluded(agreementDraft, 1, customMail.indices[1], true);
+eq('reselecting matching group reaches all equivalent metadata copies',
+  customMail.indices.map((j, i) => agreementDraft[i].props[j].included), [true,true,true]);
+const editedMail = agreementDraft[1].props[commonMail.indices[1]];
+editedMail.value = 'different@example.com';
+V.synchronizeMergeSelection(agreementDraft, 1, commonMail.indices[1]);
+eq('changing an actual value removes row agreement', rowFor('EMAIL', 'User@EXAMPLE.com').agreement, 'different');
+editedMail.value = 'user@EXAMPLE.com';
+V.synchronizeMergeSelection(agreementDraft, 1, commonMail.indices[1]);
+eq('restoring equivalent value restores row agreement', rowFor('EMAIL', 'User@EXAMPLE.com').agreement, 'same');
+editedMail.params.TYPE = ['HOME'];
+V.synchronizeMergeSelection(agreementDraft, 1, commonMail.indices[1]);
+eq('different standard labels flagged as metadata disagreement', rowFor('EMAIL', 'User@EXAMPLE.com').agreement, 'metadata');
+V.setMergeFieldIncluded(agreementDraft, 1, commonMail.indices[1], false);
+ok('different TYPE contributes independently even with equivalent value',
+  agreementDraft[0].props[commonMail.indices[0]].included && agreementDraft[2].props[commonMail.indices[2]].included);
+
+const bestPhones = values => V.getValues(V.mergeContacts(values.map(value => labeledCard(['TEL:' + value]))), 'TEL');
+eq('national numbers prefer existing spaces', bestPhones(['012345678', '0123 45678']), ['0123 45678']);
+eq('international spelling wins over more spaced national', bestPhones(['0123 45 678', '+4912345678']), ['+4912345678']);
+eq('well-spaced international spelling preferred over compact', bestPhones(['+4912345678', '+49 123 45678']), ['+49 123 45678']);
+eq('equally formatted explicit plus preferred over 00', bestPhones(['0049 123 45678', '+49 123 45678']), ['+49 123 45678']);
+eq('individual digit spaces are not rewarded', bestPhones(['012345678', '0 1 2 3 4 5 6 7 8']), ['012345678']);
+eq('typographic spaces and hyphens are formatting only', bestPhones(['+49 123 45678', '+49\u00a0123\u201145678']), ['+49 123 45678']);
+eq('nonbreaking spaced number preferred to compact', bestPhones(['+4912345678', '+49\u202f123\u202f45678']), ['+49\u202f123\u202f45678']);
+eq('ties keep the primary/metadata-owner grouping', bestPhones(['0123 45678', '01234 5678']), ['0123 45678']);
+eq('does not invent additional spaces', bestPhones(['+4912345678', '004912345678']), ['+4912345678']);
+eq('selected URI syntax stays valid when other source uses spaces',
+  V.getValues(V.mergeContacts([labeledCard(['TEL;VALUE=uri:tel:+4912345678']), labeledCard(['TEL:+49 123 45678'])]), 'TEL'),
+  ['tel:+4912345678']);
+eq('explicit 00 converted to a global URI when selected syntax is tel:',
+  V.getValues(V.mergeContacts([labeledCard(['TEL;VALUE=uri:tel:+4912345678']), labeledCard(['TEL:0049 123 45678'])]), 'TEL'),
+  ['tel:+4912345678']);
+eq('matching extensions are preserved in tel URI', bestPhones(['tel:+4912345678;ext=123', 'tel:+49 123 45678;ext=123']), ['tel:+4912345678;ext=123']);
+eq('uninterpreted phone values do not become equivalent', bestPhones(['call 123', 'call 1 2 3']), ['call 123','call 1 2 3']);
+const bestMail = values => V.getValues(V.mergeContacts(values.map(value => labeledCard(['EMAIL:' + value]))), 'EMAIL');
+eq('partial lowercase preference does not invent an absent spelling', bestMail(['USER@example.COM','User@example.com']), ['User@example.com']);
+eq('equal uppercase-count ties keep chosen spelling', bestMail(['User@example.com', 'user@Example.com']), ['User@example.com']);
+eq('mail aliases are not guessed to be equivalent', bestMail(['user@example.com','user+tag@example.com','u.ser@example.com']),
+  ['user@example.com','user+tag@example.com','u.ser@example.com']);
+const omittedSpelling = V.createMergeDraft([
+  labeledCard(['EMAIL;TYPE=HOME:User@example.com']), labeledCard(['EMAIL;TYPE=WORK:user@example.com'])
+]);
+V.setMergeFieldIncluded(omittedSpelling, 1, omittedSpelling[1].props.findIndex(p => p.name === 'EMAIL'), false);
+eq('preferred spelling never taken from an omitted contributor',
+  V.getValues(V.resolveInteractiveMerge(omittedSpelling).contact, 'EMAIL'), ['User@example.com']);
+const ambiguousAgreement = V.createMergeDraft(phoneCards(['0123456789','+49 123456789','+44 123456789']));
+const ambiguousRow = V.buildMergeRows(ambiguousAgreement).find(r => r.name === 'TEL');
+eq('ambiguous national match is not agreement', ambiguousRow.agreement, 'different');
+V.setMergeFieldIncluded(ambiguousAgreement, 0, ambiguousRow.indices[0], false);
+eq('ambiguous national match does not link international keep checkboxes',
+  ambiguousRow.indices.map((j, i) => ambiguousAgreement[i].props[j].included), [false,true,true]);
+eq('original imported spelling remains unchanged', V.getValues(agreementCards[0], 'EMAIL')[0], 'User@EXAMPLE.com');
 
 const street = ';;Main Street;City;;12345;DE';
 const addressDraft = V.createMergeDraft([

@@ -97,6 +97,10 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-comparison th, .merge-comparison td { text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); padding: 6px 8px; overflow-wrap: anywhere; }
 .merge-comparison th { text-transform: none; letter-spacing: normal; color: var(--ink); }
 .merge-comparison th .merge-help { font-size: .73rem; font-weight: 400; }
+.merge-comparison .merge-agreement { display: block; font-size: .72rem; margin-top: 3px; font-weight: 600; color: var(--muted); }
+.merge-comparison tr[data-agreement="same"] .merge-agreement { color: var(--ok); }
+.merge-comparison tr[data-agreement="different"] .merge-agreement,
+.merge-comparison tr[data-agreement="metadata"] .merge-agreement { color: var(--ink); border-left: 3px solid var(--accent); padding-left: 5px; }
 .merge-comparison td { background: var(--panel); }
 .merge-comparison tr:hover td { background: var(--panel); }
 .merge-comparison thead th { position: sticky; top: 0; z-index: 2; background: var(--group); font-weight: 600; }
@@ -117,6 +121,8 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-comparison .merge-types { min-width: 0; flex: 1; }
 .merge-comparison .merge-add-label { font-size: .72rem; padding: 1px 5px; margin: 2px 0; }
 .merge-comparison .merge-status { font-size: .73rem; font-weight: 400; }
+.merge-comparison .merge-spelling-note { font-size: .73rem; font-weight: 600; color: var(--ok); overflow-wrap: anywhere; }
+.merge-comparison .merge-spelling-note:empty { display: none; }
 .merge-comparison .merge-field-label:empty { display: none; }
 .merge-comparison .contact-photo { max-height: 112px; }
 .merge-field { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 8px; }
@@ -275,6 +281,10 @@ const I18N = {
     merge_interactive: 'Slå ihop markerade interaktivt',
     merge_title: 'Interaktiv sammanslagning',
     merge_instruction: 'Avmarkera gamla värden eller redigera fälten. Identiska fält markeras tillsammans. För FN och N väljs det vanligaste värdet (primärt kort vid lika antal); välj ett annat för att ersätta det.',
+    merge_agreement_same: 'Samma i alla kort',
+    merge_agreement_metadata: 'Etiketter/parametrar skiljer sig',
+    merge_agreement_different: 'Värden skiljer sig eller saknas',
+    merge_output_spelling: 'Exportformat',
     merge_card: 'Kort {0}',
     merge_primary: 'Primärt kort',
     merge_field: 'Fält',
@@ -416,6 +426,10 @@ const I18N = {
     merge_interactive: 'Merge selected interactively',
     merge_title: 'Interactive merge',
     merge_instruction: 'Uncheck outdated values or edit fields. Identical fields are selected together. For FN and N, the most common value is selected (primary card breaks ties); choose another to replace it.',
+    merge_agreement_same: 'Same in all cards',
+    merge_agreement_metadata: 'Labels/parameters differ',
+    merge_agreement_different: 'Values differ or are missing',
+    merge_output_spelling: 'Exported spelling',
     merge_card: 'Card {0}',
     merge_primary: 'Primary card',
     merge_field: 'Field',
@@ -753,10 +767,15 @@ const NATIONAL_DIALING_PREFIXES = new Map([
 
 // For matching, preserve the complete number and an explicit extension.
 // Complex tel: URIs (e.g. with phone-context or isub) are not interpreted.
+function phoneSeparators(value) {
+  // Common typographic alternatives to ordinary spaces and hyphens.
+  return value.replace(/[\u00a0\u2007\u2009\u202f]/g, ' ').replace(/[\u2010\u2011\u2012\u2013]/g, '-');
+}
+
 function parsedPhone(value) {
   const input = value.trim();
   const uri = input.match(/^tel:([^;]+)(?:;ext=(\d+))?$/i);
-  const number = uri ? uri[1] : input;
+  const number = phoneSeparators(uri ? uri[1] : input);
   if (!/^(?:\+|00)?[0-9 ().-]+$/.test(number) || !/\d/.test(number)) return null;
   let compact = number.replace(/[ ().-]/g, '');
   if (number.startsWith('00')) compact = '+' + compact.slice(2);
@@ -985,8 +1004,26 @@ function exactPropSig(p) {
 
 // A property group is local to its original card. Compare its contents,
 // not its arbitrary identifier, so different custom labels stay independent.
-function selectionKey(card, prop) {
-  const localSig = p => exactPropSig(Object.assign({}, p, { group: null }));
+function comparisonLocalSig(p, context) {
+  const copy = Object.assign({}, p, { group: null, params: Object.assign({}, p.params) });
+  if (isLabeledProp(p)) {
+    if (copy.params.TYPE) setTypes(copy, Array.from(new Set(copy.params.TYPE.map(v => v.toUpperCase()))).sort());
+    if (!p.binary && hasPropertyValue(p) && ['TEL', 'EMAIL'].includes(p.name)) {
+      copy.value = JSON.stringify(labeledValueKey(p, context));
+    }
+  }
+  return exactPropSig(copy);
+}
+
+function draftPhoneContext(draft) {
+  // Compare all visible source values, even deselected ones. A national
+  // number must not become linked to an ambiguous international number
+  // merely because the user unchecked a competing source.
+  return buildPhoneMatchContext(draft.flatMap(card => card.props.filter(p => p.name === 'TEL').map(p => p.value)));
+}
+
+function selectionKey(card, prop, context) {
+  const localSig = p => comparisonLocalSig(p, context);
   const companions = prop.group ? card.props.filter(p => p !== prop && p.group === prop.group && hasPropertyContent(p, card.props))
     .map(localSig).sort() : [];
   return JSON.stringify([localSig(prop), companions]);
@@ -996,11 +1033,11 @@ function isNameProp(p) {
   return p.name === 'FN' || p.name === 'N';
 }
 
-function nameCandidates(draft, name, omittedKey, metadataOnly = false) {
+function nameCandidates(draft, name, omittedKey, metadataOnly = false, context) {
   const candidates = new Map();
   draft.forEach((card, i) => card.props.forEach(p => {
     if (p.name !== name || !(metadataOnly ? !hasPropertyValue(p) && hasDataParameters(p) : hasPropertyValue(p))) return;
-    const key = selectionKey(card, p);
+    const key = selectionKey(card, p, context);
     if (key === omittedKey) return;
     if (!candidates.has(key)) candidates.set(key, new Set());
     candidates.get(key).add(i);
@@ -1010,10 +1047,11 @@ function nameCandidates(draft, name, omittedKey, metadataOnly = false) {
 }
 
 function selectPreferredName(draft, name, omittedKey) {
-  const candidate = nameCandidates(draft, name, omittedKey)[0] || nameCandidates(draft, name, omittedKey, true)[0];
+  const context = draftPhoneContext(draft);
+  const candidate = nameCandidates(draft, name, omittedKey, false, context)[0] || nameCandidates(draft, name, omittedKey, true, context)[0];
   const key = candidate && candidate[0];
   draft.forEach(card => card.props.forEach(p => {
-    if (p.name === name) p.included = !!key && selectionKey(card, p) === key;
+    if (p.name === name) p.included = !!key && selectionKey(card, p, context) === key;
   }));
 }
 
@@ -1021,10 +1059,11 @@ function setMergeFieldIncluded(draft, cardIndex, propIndex, included) {
   const card = draft[cardIndex];
   const prop = card.props[propIndex];
   if (included && !hasPropertyContent(prop, card.props, p => p === prop || p.included)) return;
-  const key = selectionKey(card, prop);
+  const context = draftPhoneContext(draft);
+  const key = selectionKey(card, prop, context);
   draft.forEach(c => c.props.forEach(p => {
     if (p.name !== prop.name) return;
-    if (selectionKey(c, p) === key) p.included = included;
+    if (selectionKey(c, p, context) === key) p.included = included;
     else if (included && isNameProp(prop)) p.included = false;
   }));
   // Removing the selected name chooses the next candidate, just as removing
@@ -1042,10 +1081,11 @@ function synchronizeMergeSelection(draft, cardIndex, propIndex) {
   }
   // An edit can make two previously distinct fields (or groups) identical.
   // Keep the information if either matching copy was selected.
+  const context = draftPhoneContext(draft);
   const selected = new Set(draft.flatMap(card =>
-    card.props.filter(p => p.included && !isNameProp(p)).map(p => selectionKey(card, p))));
+    card.props.filter(p => p.included && !isNameProp(p)).map(p => selectionKey(card, p, context))));
   draft.forEach(card => card.props.forEach(p => {
-    if (!isNameProp(p)) p.included = selected.has(selectionKey(card, p));
+    if (!isNameProp(p)) p.included = selected.has(selectionKey(card, p, context));
   }));
 }
 
@@ -1078,20 +1118,40 @@ function mergeColumnOrder(draft) {
 
 // Align each property kind into rows, matching shared values first even if
 // their input order differs. Remaining alternatives share rows by position.
+function mergeRowValueKey(card, p, context) {
+  return isLabeledProp(p) ? JSON.stringify(hasPropertyValue(p) ? labeledValueKey(p, context) :
+    ['metadata-only', metadataSignature(p, card.props.filter(other => p.group && other !== p && other.group === p.group &&
+      hasPropertyContent(other, card.props)).map(prop => ({ prop })))]) :
+    p.name === 'PHOTO' ? exactPropSig(Object.assign({}, p, { group: null })) : JSON.stringify([p.value, p.binary]);
+}
+
+// Agreement describes all source fields in the displayed row, independently
+// of the user's keep/omit decisions. Missing values are never an agreement.
+function mergeRowAgreement(draft, indices, context = draftPhoneContext(draft)) {
+  const props = indices.map((j, i) => j === null ? null : draft[i].props[j]);
+  if (!props.length || props.some((p, i) => !p || !hasPropertyContent(p, draft[i].props))) return 'different';
+  const first = selectionKey(draft[0], props[0], context);
+  if (props.every((p, i) => selectionKey(draft[i], p, context) === first)) return 'same';
+  const valueKey = (card, p) => {
+    if (p.name !== 'PHOTO') return mergeRowValueKey(card, p, context);
+    const photo = photoForExport(p);
+    return JSON.stringify([photo.value, photo.binary]);
+  };
+  const value = valueKey(draft[0], props[0]);
+  return props.every((p, i) => valueKey(draft[i], p) === value) ? 'metadata' : 'different';
+}
+
 function buildMergeRows(draft) {
   const rows = [];
   const visible = draft.flatMap(card => card.props).filter(p => !WRITE_SKIP.includes(p.name));
   const names = Array.from(new Set(orderProps(visible).map(p => p.name)));
-  const context = buildPhoneMatchContext(visible.filter(p => p.name === 'TEL').map(p => p.value));
+  const context = draftPhoneContext(draft);
   for (const name of names) {
     const buckets = new Map();
     const remaining = draft.map(() => []);
     draft.forEach((card, i) => card.props.forEach((p, j) => {
       if (p.name !== name) return;
-      const key = isLabeledProp(p) ? JSON.stringify(hasPropertyValue(p) ? labeledValueKey(p, context) :
-        ['metadata-only', metadataSignature(p, card.props.filter(other => p.group && other !== p && other.group === p.group &&
-          hasPropertyContent(other, card.props)).map(prop => ({ prop })))]) :
-        p.name === 'PHOTO' ? exactPropSig(Object.assign({}, p, { group: null })) : JSON.stringify([p.value, p.binary]);
+      const key = mergeRowValueKey(card, p, context);
       if (!buckets.has(key)) buckets.set(key, draft.map(() => []));
       buckets.get(key)[i].push(j);
     }));
@@ -1113,7 +1173,7 @@ function buildMergeRows(draft) {
       rows.push({ name, indices: remaining.map(indices => indices.length ? indices.shift() : null) });
     }
   }
-  return rows;
+  return rows.map(row => Object.assign(row, { agreement: mergeRowAgreement(draft, row.indices, context) }));
 }
 
 // Compatibility rule for exporters that explicitly mark a note as HTML.
@@ -1277,18 +1337,46 @@ function sourcePropertyRef(e) {
   return { cardIndex: e.cardIndex, propIndex: e.propIndex };
 }
 
+function preferredEmailSpelling(owner, bucket) {
+  // Select an existing spelling, rather than forcing the local part to
+  // lowercase. Equal scores keep the chosen metadata owner's spelling.
+  const uppercase = value => (value.match(/\p{Lu}/gu) || []).length;
+  return bucket.reduce((best, c) => {
+    const value = c.entry.prop.value.trim();
+    return uppercase(value) < uppercase(best) ? value : best;
+  }, owner.value.trim());
+}
+
+function phoneSpellingRank(value) {
+  const parsed = parsedPhone(value);
+  if (!parsed) return [-1, -1, -1];
+  const spelling = phoneSeparators(value.trim().replace(/^tel:/i, '').split(';')[0]);
+  // Country-agnostic preference for existing, reasonably grouped spellings.
+  // Do not guess group boundaries or reward spaces between individual digits.
+  const spaced = /^\+?\d+(?: \d{2,})+$/.test(spelling);
+  const separated = /(?:\d{2,}[-. ]\d{2,}|\(\d{2,}\) ?\d{2,})/.test(spelling);
+  return [parsed.number.startsWith('+') ? 1 : 0, spaced ? 2 : separated ? 1 : 0, spelling.startsWith('+') ? 1 : 0];
+}
+
 function preferredPhoneSpelling(owner, bucket) {
-  const explicit = bucket.find(c => {
-    const parsed = parsedPhone(c.entry.prop.value);
-    return parsed && parsed.number.startsWith('+');
-  });
-  if (!explicit) return owner.value;
-  // Preserve the selected variant's syntax (tel: URI vs plain number) while
-  // preferring an explicit international form. Extensions have already been
-  // compared separately, so a plain number can never lose an extension here.
-  const value = explicit.entry.prop.value.trim();
+  if (!parsedPhone(owner.value)) return owner.value;
+  let value = owner.value.trim(), rank = phoneSpellingRank(value);
+  for (const c of bucket) {
+    const candidate = c.entry.prop.value.trim();
+    const next = phoneSpellingRank(candidate);
+    const firstDifference = next.findIndex((n, i) => n !== rank[i]);
+    if (firstDifference !== -1 && next[firstDifference] > rank[firstDifference]) {
+      value = candidate;
+      rank = next;
+    }
+  }
+  // Preserve the chosen variant's URI vs plain syntax. A tel URI cannot
+  // contain literal spaces; extensions have already been compared separately.
   const isURI = /^tel:/i.test(owner.value.trim());
-  return isURI ? (/^tel:/i.test(value) ? value : 'tel:' + value) : value.replace(/^tel:/i, '');
+  const number = value.replace(/^tel:/i, '');
+  if (!isURI) return number;
+  const uriNumber = phoneSeparators(number).replace(/ /g, '');
+  return 'tel:' + (parsedPhone(value).number.startsWith('+') ? uriNumber.replace(/^00/, '+') : uriNumber);
 }
 
 function consolidateLabeledEntries(entries, statuses, omittedTypes, preferredVariants) {
@@ -1338,7 +1426,10 @@ function consolidateLabeledEntries(entries, statuses, omittedTypes, preferredVar
     const chosen = variants.get(preferredVariants && preferredVariants.get(metadataKey)) || ranked[0];
     const owner = chosen.members[0];
     const prop = cloneProp(owner.entry.prop);
-    if (prop.name === 'TEL' && bucket.length > 1) prop.value = preferredPhoneSpelling(prop, bucket);
+    if (bucket.length > 1 && hasPropertyValue(prop) && !prop.binary) {
+      if (prop.name === 'TEL') prop.value = preferredPhoneSpelling(prop, bucket);
+      if (prop.name === 'EMAIL') prop.value = preferredEmailSpelling(prop, bucket);
+    }
     const result = Object.assign({}, owner.entry, {
       prop, contributors: bucket.map(c => sourcePropertyRef(c.entry)),
       metadataKey, selectedVariantKey: chosen.key,
@@ -1360,8 +1451,8 @@ function consolidateLabeledEntries(entries, statuses, omittedTypes, preferredVar
       if (c === owner) mark(e, 'merge_kept');
       else if (c.key !== chosen.key) mark(e, 'merge_other_metadata');
       else {
-        const before = exactPropSig(Object.assign({}, owner.entry.prop, { group: null }));
-        const current = exactPropSig(Object.assign({}, e.prop, { group: null }));
+        const before = comparisonLocalSig(owner.entry.prop, context);
+        const current = comparisonLocalSig(e.prop, context);
         mark(e, before === current ? 'merge_duplicate' : 'merge_consolidated');
       }
       if (c !== owner) c.companions.forEach(m => {
@@ -1541,6 +1632,7 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
   let entries = [];
   const seen = new Set();
   const singletons = new Map();
+  const comparisonContext = draftPhoneContext(draft);
   const nameTemplates = new Map();
   const hasRealUID = draft.some(card => card.props.some(p => p.included && p.name === 'UID' && hasPropertyValue(p)));
   const claimedGroups = new Set();
@@ -1589,11 +1681,11 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
           return;
         }
         if (singletons.has(p.name)) {
-          statuses[cardIndex][propIndex] = singletons.get(p.name) === selectionKey(card, p)
+          statuses[cardIndex][propIndex] = singletons.get(p.name) === selectionKey(card, p, comparisonContext)
             ? 'merge_duplicate' : 'merge_other_singleton';
           return;
         }
-        singletons.set(p.name, selectionKey(card, p));
+        singletons.set(p.name, selectionKey(card, p, comparisonContext));
       }
       const key = exactPropSig(prop);
       if (!isLabeledProp(prop) && seen.has(key)) {
@@ -2102,6 +2194,20 @@ function associatedLabelText(card, p) {
 }
 
 function refreshDraftRows(statuses, entries = []) {
+  const spellingNotes = new Map();
+  for (const e of entries) {
+    if (!['TEL', 'EMAIL'].includes(e.prop.name) || !hasPropertyValue(e.prop) || e.prop.binary ||
+        !e.contributors || e.contributors.length < 2) continue;
+    const sources = e.contributors.map(c => Object.assign({}, c, {
+      value: state.mergeDraft[c.cardIndex].props[c.propIndex].value
+    }));
+    if (new Set(sources.map(c => c.value)).size < 2) continue;
+    const owner = sources.find(c => c.cardIndex === e.cardIndex && c.propIndex === e.propIndex);
+    const match = owner && owner.value === e.prop.value ? owner : sources.find(c => c.value === e.prop.value);
+    const source = match || owner || sources[0];
+    spellingNotes.set(source.cardIndex + ':' + source.propIndex,
+      t('merge_output_spelling') + (match ? '' : ': ' + e.prop.value));
+  }
   state.mergeDraft.forEach((card, i) => card.props.forEach((p, j) => {
     const row = document.getElementById('merge-field-' + i + '-' + j);
     if (!row) return;
@@ -2133,7 +2239,19 @@ function refreshDraftRows(statuses, entries = []) {
     }
     const custom = row.querySelector('.merge-associated-label');
     if (custom) custom.textContent = associatedLabelText(card, p);
+    const spelling = row.querySelector('.merge-spelling-note');
+    if (spelling) spelling.textContent = spellingNotes.get(i + ':' + j) || '';
   }));
+  if (state.editorMode === 'merge') {
+    const context = draftPhoneContext(state.mergeDraft);
+    // Keep cells in place while the user is typing; refresh the agreement of
+    // the displayed values without moving the caret or losing scroll position.
+    document.querySelectorAll('#merge-grid tr[data-merge-indices]').forEach(row => {
+      const agreement = mergeRowAgreement(state.mergeDraft, JSON.parse(row.dataset.mergeIndices), context);
+      row.dataset.agreement = agreement;
+      row.querySelector('.merge-agreement').textContent = t('merge_agreement_' + agreement);
+    });
+  }
 }
 
 function updateDraftEditor() {
@@ -2352,9 +2470,11 @@ function mergeComparisonHTML() {
         '<div class="merge-source">' + esc(t('merge_card', col + 1) + ' · ' + (c.originalName || t('no_name'))) + '</div>' +
         (i === 0 ? '<div class="merge-primary-marker">' + esc(t('merge_primary')) + '</div>' : '') + '</th>';
     }).join('') + '</tr></thead><tbody>' +
-    buildMergeRows(draft).map(row => {
+    buildMergeRows(draft).map((row, i) => {
       const hint = { N: 'merge_n_hint', ADR: 'merge_adr_hint', ORG: 'merge_org_hint' }[row.name];
-      return '<tr><th scope="row">' + esc(heading(row.name)) +
+      const agreementId = 'merge-agreement-' + i;
+      return '<tr data-agreement="' + row.agreement + '" data-merge-indices="' + esc(JSON.stringify(row.indices)) + '"><th scope="row" aria-describedby="' + agreementId + '">' + esc(heading(row.name)) +
+        '<span class="merge-agreement" id="' + agreementId + '" aria-hidden="true">' + esc(t('merge_agreement_' + row.agreement)) + '</span>' +
         (hint ? '<div class="merge-help">' + esc(t(hint)) + '</div>' : '') + '</th>' +
         columns.map(i => {
           const j = row.indices[i];
@@ -2393,6 +2513,7 @@ function mergeFieldHTML(p, cardIndex, propIndex) {
       (canAddCustomLabel(state.mergeDraft[cardIndex], p) ?
         '<button type="button" class="small merge-add-label"' + attrs + '>' + esc(t('edit_custom_label')) + '</button>' : '') +
       '</div><div class="merge-associated-label merge-help">' + esc(associatedLabelText(state.mergeDraft[cardIndex], p)) + '</div>' : '') +
+    (compact && ['TEL', 'EMAIL'].includes(p.name) ? '<div class="merge-spelling-note"></div>' : '') +
     (compact && !readonly ? '' : '<div class="merge-status" id="merge-status-' + key + '"></div>') + '</div>';
 }
 

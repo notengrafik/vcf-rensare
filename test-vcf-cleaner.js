@@ -589,6 +589,129 @@ eq('do not discard unrelated grouped data in a metadata variant', V.getValues(co
 eq('preserve address in an unrelated-property group rather than guessing', V.getProps(complexMerged,'ADR').length, 2);
 eq('metadata selection does not mutate source cards', V.getProps(maierA,'EMAIL')[0].params, {TYPE:['PREF'],'X-CN':['Vorzimmer Maier']});
 
+console.log('== Missing/empty fields and meaningful parameters ==');
+const emptyCard = V.parseVCF([
+  'BEGIN:VCARD', 'VERSION:3.0', 'FN:', 'FN:Same Contact', 'N:;;;;',
+  'NOTE:', 'NOTE:   ', 'NOTE:Useful note', 'NOTE:\\n\\n',
+  'TEL;TYPE=WORK:', 'EMAIL;TYPE=HOME:  ', 'EMAIL:person@example.org',
+  'ORG:;;', 'ORG:Actual organisation', 'ADR:;;;;;;', 'ADR;TYPE=HOME:;;;;;;',
+  'GENDER:;', 'PHOTO;ENCODING=b;TYPE=PNG:', 'X-EMPTY:', 'X-COUNT:0',
+  'X-TEXT:;', 'X-DATA;X-KEY=useful:', 'UID:', 'REV:', 'END:VCARD'
+].join('\r\n'), 'empty-source.vcf')[0];
+const usefulCard = labeledCard(['N:Contact;Same;;;', 'NOTE:Another useful note', 'TEL;TYPE=CELL:012345678',
+  'ADR;TYPE=WORK:;;Main Street;City;;12345;DE', 'NOTE:'], 'useful.vcf');
+const originalEmptyCard = JSON.stringify(emptyCard);
+const emptyDraft = V.createMergeDraft([emptyCard, usefulCard]);
+eq('source empty NOTE rows are absent from merge draft', V.getValues(emptyDraft[0], 'NOTE'), ['Useful note']);
+eq('empty phone is not a selectable field in initial draft', V.getValues(emptyDraft[0], 'TEL'), []);
+eq('empty structured ADR fields are absent from merge draft', V.getValues(emptyDraft[0], 'ADR'), []);
+eq('empty structured ORG does not hide actual organisation', V.contactOrg(emptyCard), 'Actual organisation');
+eq('empty first FN does not hide later name', V.contactName(emptyCard), 'Same Contact');
+eq('empty notes do not render as blank separators', V.contactNote(emptyCard), 'Useful note');
+ok('missing structured name remains available as an editable placeholder',
+  emptyDraft[0].props.some(p => p.name === 'N' && p.value === '' && !p.included));
+const emptyMerge = V.resolveInteractiveMerge(emptyDraft);
+eq('only nonempty notes remain, distinct notes preserved', V.getValues(emptyMerge.contact,'NOTE'), ['Useful note','Another useful note']);
+eq('only actual address kept', V.getValues(emptyMerge.contact,'ADR'), [';;Main Street;City;;12345;DE']);
+eq('empty phone and email omitted; supplied values retained', [V.getValues(emptyMerge.contact,'TEL'), V.getValues(emptyMerge.contact,'EMAIL')],
+  [['012345678'],['person@example.org']]);
+eq('empty photo is not retained', V.getValues(emptyMerge.contact,'PHOTO'), []);
+eq('zero and punctuation are actual text', [V.getValues(emptyMerge.contact,'X-COUNT'), V.getValues(emptyMerge.contact,'X-TEXT')], [['0'],[';']]);
+eq('parameter-only vendor-specific property retained', V.getProps(emptyMerge.contact,'X-DATA')[0].params, {'X-KEY':['useful']});
+eq('fully empty extension and empty optional GENDER omitted', [V.getValues(emptyMerge.contact,'X-EMPTY'),V.getValues(emptyMerge.contact,'GENDER')], [[],[]]);
+eq('quick merge and interactive merge omit the same empty notes', V.getValues(V.mergeContacts([emptyCard,usefulCard]), 'NOTE'), ['Useful note','Another useful note']);
+eq('raw original imported card remains unchanged', JSON.stringify(emptyCard), originalEmptyCard);
+eq('empty address/phone comparison cells behave like missing fields', V.buildMergeRows(emptyDraft)
+  .filter(row => ['ADR','TEL'].includes(row.name)).map(row => row.indices[0]), [null,null]);
+
+const blankAddressA = labeledCard(['ADR;TYPE=HOME;LABEL="Main Street 12, 12345 City":;;;;;;',
+  'item1.ADR:;;;;;;','item1.LABEL:Full formatted address',
+  'item2.TEL;TYPE=HOME:', 'item2.X-ABLABEL:Home',
+  'item3.EMAIL:','item3.X-INFORMATION:Keep separately',
+  'X-VENDOR;X-DATA="one, two":','NOTE;TYPE=WORK:']);
+const blankAddressB = labeledCard(['ADR;TYPE=WORK;LABEL="Second Street 5, 98765 City":;;;;;;',
+  'ADR;TYPE=WORK;LABEL="Main Street 12, 12345 City":;;;;;;',
+  'ADR;GEO="geo:51.05,13.74";TZ=Europe/Berlin:;;;;;;']);
+const addressOnly = V.mergeContacts([blankAddressA, blankAddressB]);
+const addressProps = V.getProps(addressOnly,'ADR');
+eq('formatted-only addresses with different actual data remain separate', addressProps.length, 4);
+const mainStreet = addressProps.find(p => p.params.LABEL && p.params.LABEL[0].startsWith('Main'));
+eq('quoted address LABEL including comma and whitespace preserved', mainStreet.params.LABEL, ['Main Street 12, 12345 City']);
+eq('identical formatted-only address metadata combines standard labels', mainStreet.params.TYPE, ['HOME','WORK']);
+eq('address with grouped formatted LABEL kept as a group', V.getValues(addressOnly,'LABEL'), ['Full formatted address']);
+ok('grouped formatted LABEL remains attached to empty ADR owner', addressProps.some(p => p.group === V.getProps(addressOnly,'LABEL')[0].group && p.value === ';;;;;;'));
+eq('geo-only address retained with exact coordinates/timezone', addressProps.find(p => p.params.GEO).params.GEO, ['geo:51.05,13.74']);
+eq('empty grouped phone and its mere custom label omitted', [V.getValues(addressOnly,'TEL'),V.getValues(addressOnly,'X-ABLABEL')], [[],[]]);
+eq('unrelated meaningful group property preserved even if an empty owner disappears', V.getValues(addressOnly,'X-INFORMATION'), ['Keep separately']);
+const addressOnlyRoundtrip = V.parseVCF(V.serializeVCF([addressOnly]))[0];
+eq('formatted-only address survives export with original label contents',
+  V.getProps(addressOnlyRoundtrip,'ADR').find(p => p.params.LABEL && p.params.LABEL[0].startsWith('Main')).params.LABEL,
+  ['Main Street 12, 12345 City']);
+eq('metadata-only extension preserves quoted comma parameter through roundtrip',
+  V.getProps(addressOnlyRoundtrip,'X-VENDOR')[0].params['X-DATA'], ['one, two']);
+eq('different GEO coordinates not conflated for blank address values', V.getProps(V.mergeContacts([
+  labeledCard(['ADR;GEO="geo:51,13":;;;;;;']), labeledCard(['ADR;GEO="geo:52,14":;;;;;;'])]), 'ADR').length, 2);
+eq('different grouped formatted-only addresses remain separate', V.getProps(V.mergeContacts([
+  labeledCard(['item1.ADR:;;;;;;', 'item1.LABEL:Address A']), labeledCard(['item1.ADR:;;;;;;', 'item1.LABEL:Address B'])]), 'ADR').length, 2);
+const groupedLabelDraft = V.createMergeDraft([blankAddressA, usefulCard]);
+const groupLabel = groupedLabelDraft[0].props.find(p => p.name === 'LABEL');
+groupLabel.included = false;
+eq('unchecking only real data on blank grouped ADR also omits its empty owner',
+  V.getProps(V.resolveInteractiveMerge(groupedLabelDraft).contact,'ADR').filter(p => p.group).length, 0);
+
+const noteIndex = emptyDraft[0].props.findIndex(p => p.name === 'NOTE');
+emptyDraft[0].props[noteIndex].value = '  ';
+V.synchronizeMergeSelection(emptyDraft, 0, noteIndex);
+eq('clearing a field during interactive edit marks it empty', V.resolveInteractiveMerge(emptyDraft).statuses[0][noteIndex], 'merge_empty');
+eq('cleared note omitted at resolution even if previously selected', V.getValues(V.resolveInteractiveMerge(emptyDraft).contact,'NOTE'), ['Another useful note']);
+emptyDraft[0].props[noteIndex].value = 'Corrected note';
+V.synchronizeMergeSelection(emptyDraft, 0, noteIndex);
+ok('typing a replacement into a cleared selected field retains it', V.getValues(V.resolveInteractiveMerge(emptyDraft).contact,'NOTE').includes('Corrected note'));
+
+const emptyEdit = V.createEditDraft(emptyCard);
+eq('normal editor hides original empty optional fields', V.getValues(emptyEdit, 'NOTE'), ['Useful note']);
+emptyEdit.props.find(p => p.name === 'NOTE').value = '';
+eq('normal editor does not save a cleared note', V.getValues({props:V.editDraftProps(emptyEdit)},'NOTE'), []);
+const addedNote = {name:'NOTE', group:null, params:{}, value:'', binary:false, included:true};
+emptyEdit.props.push(addedNote);
+eq('new but unfilled field is not saved', V.getValues({props:V.editDraftProps(emptyEdit)},'NOTE'), []);
+addedNote.value = 'New note';
+eq('new field becomes present once entered', V.getValues({props:V.editDraftProps(emptyEdit)},'NOTE'), ['New note']);
+const directExport = V.parseVCF(V.serializeVCF([emptyCard]))[0];
+eq('unmerged cleaned VCF export removes genuinely blank fields', V.getValues(directExport,'NOTE'), ['Useful note']);
+eq('export generates required structured name from existing FN', V.getValues(directExport,'N'), ['Contact;Same;;;']);
+eq('unmerged export does not emit an empty duplicate FN', V.getValues(directExport,'FN'), ['Same Contact']);
+eq('unmerged export preserves parameter-only unknown extension', V.getProps(directExport,'X-DATA')[0].params, {'X-KEY':['useful']});
+eq('CSV also ignores blank email values and empty note rows',
+  V.serializeCSV([emptyCard]).split('\r\n')[1].split(',').slice(4), ['person@example.org','Actual organisation','Useful note']);
+eq('a nameless card exports structural placeholders, not invented personal data',
+  ['FN','N'].map(name => V.getValues(V.parseVCF(V.serializeVCF([V.parseVCF('BEGIN:VCARD\r\nTEL:123456789\r\nEND:VCARD')[0]]))[0],name)),
+  [[''],[';;;;']]);
+const blankNameOnly = V.parseVCF('BEGIN:VCARD\r\nN:;;;;\r\nEMAIL:fallback@example.org\r\nEND:VCARD')[0];
+eq('blank N cannot prevent useful fallback display name', V.contactName(blankNameOnly), 'fallback@example.org');
+const solelyBlank = ['BEGIN:VCARD','VERSION:3.0','FN:','N:;;;;','TEL;TYPE=HOME:','EMAIL:','ORG:;;','END:VCARD'].join('\r\n');
+eq('empty name, phone, email and organisation never produce duplicate suggestions',
+  V.findDuplicateGroups([V.parseVCF(solelyBlank)[0],V.parseVCF(solelyBlank)[0]]).length, 0);
+eq('quoted legacy TYPE lists still parsed as separate standard labels',
+  V.getProps(labeledCard(['TEL;TYPE="HOME,VOICE":123456789']),'TEL')[0].params.TYPE, ['HOME','VOICE']);
+
+const emptyTemplate = V.parseVCF('BEGIN:VCARD\r\nFN:Same Contact\r\nN;SORT-AS=Contact:;;;;\r\nEND:VCARD')[0];
+const filledTemplateMerge = V.resolveInteractiveMerge(V.createMergeDraft([emptyTemplate]));
+eq('metadata-bearing missing name is generated without dropping its data parameter',
+  V.getProps(filledTemplateMerge.contact,'N').map(p => [p.value,p.params]), [['Contact;Same;;;',{'SORT-AS':['Contact']}]]);
+const realUID = V.mergeContacts([labeledCard(['UID;X-REF=x:']),labeledCard(['UID:real-id'])]);
+eq('empty UID cannot override actual UID', V.getValues(realUID,'UID'), ['real-id']);
+ok('empty photo alone does not count towards multiple-photo notices', V.multiplePhotoContacts([labeledCard([
+  'PHOTO;ENCODING=b;TYPE=PNG:', 'PHOTO;VALUE=URI:https://example.invalid/photo.png'])]) === 0);
+ok('blank fields with just TYPE, formatting or preference params not CSV warnings',
+  !V.csvOmitsLabelsOrPhotos([labeledCard(['TEL;TYPE=WORK;PREF=1:', 'PHOTO;ENCODING=b;TYPE=PNG:', 'item1.EMAIL:', 'item1.X-ABLABEL:Work'])]));
+eq('explicit gender N/U and an identity without sex component are meaningful',
+  V.getValues(V.mergeContacts([labeledCard(['GENDER:N','GENDER:U','GENDER:;Identity'])]),'GENDER'), ['N','U',';Identity']);
+ok('structured list placeholders also considered empty',
+  !V.hasPropertyValue({name:'ADR', value:',,;;;;;;', params:{}}));
+ok('escaped punctuation in a structured field remains genuine content',
+  V.hasPropertyValue({name:'ADR', value:'\\,;;;;;;', params:{}}));
+
 console.log('== Photo handling ==');
 // Two distinct, valid 1x1 PNG files (embedded fixtures, no network).
 const pngA = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA1sAAAAASUVORK5CYII=';

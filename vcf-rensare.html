@@ -605,8 +605,12 @@ function parseProperty(line) {
       if (v) (params.TYPE = params.TYPE || []).push(v);
     } else {
       const key = p.slice(0, eq).trim().toUpperCase();
-      const val = p.slice(eq + 1).replace(/^"|"$/g, '');
-      (params[key] = params[key] || []).push(...val.split(',').map(s => s.trim()).filter(Boolean));
+      // Quoted parameter data may contain literal commas (notably a
+      // formatted ADR LABEL or GEO URI). Retain those commas and spaces.
+      // Continue accepting the legacy quoted TYPE list used by exporters.
+      const vals = splitOutsideQuotes(p.slice(eq + 1), ',').map(v => v.trim().replace(/^"|"$/g, ''));
+      const values = key === 'TYPE' ? vals.flatMap(v => v.split(',').map(part => part.trim())) : vals;
+      (params[key] = params[key] || []).push(...values.filter(v => v.trim()));
     }
   }
   const prop = { group, name: head, params, value, binary: false };
@@ -681,15 +685,18 @@ function escapeText(v) {
 function getProps(c, name) { return c.props.filter(p => p.name === name); }
 function getValues(c, name) { return getProps(c, name).map(p => p.value); }
 
-function contactFN(c) { const v = getValues(c, 'FN'); return v.length ? v[0].trim() : ''; }
+function contactFN(c) {
+  const p = getProps(c, 'FN').find(hasPropertyValue);
+  return p ? p.value.trim() : '';
+}
 
 function contactName(c) {
   const fn = contactFN(c);
   if (fn) return fn;
-  const n = getValues(c, 'N');
-  if (n.length && n[0].trim()) {
-    const parts = n[0].split(';');
-    return ((parts[1] || '') + ' ' + (parts[0] || '')).trim();
+  const n = getProps(c, 'N').find(hasPropertyValue);
+  if (n) {
+    const name = generatedNameValue('FN', n);
+    if (name) return name;
   }
   const em = contactEmails(c);
   if (em.length) return em[0];
@@ -700,9 +707,12 @@ function contactName(c) {
 
 function contactEmails(c) { return getValues(c, 'EMAIL').map(e => e.toLowerCase().trim()).filter(Boolean); }
 function contactPhones(c) { return getValues(c, 'TEL').map(t => t.trim()).filter(Boolean); }
-function contactOrg(c) { const o = getValues(c, 'ORG'); return o.length ? o[0].replace(/;+/g, ', ').trim() : ''; }
-function contactNote(c) { const n = getValues(c, 'NOTE'); return n.length ? n.join('\n').trim() : ''; }
-function contactVersion(c) { const v = getValues(c, 'VERSION'); return v.length ? v[0] : '?'; }
+function contactOrg(c) {
+  const p = getProps(c, 'ORG').find(hasPropertyValue);
+  return p ? splitUnescaped(p.value, ';').map(part => unescapeText(part).trim()).filter(Boolean).join(', ') : '';
+}
+function contactNote(c) { return getProps(c, 'NOTE').filter(hasPropertyValue).map(p => p.value).join('\n').trim(); }
+function contactVersion(c) { return getValues(c, 'VERSION').find(v => v.trim()) || '?'; }
 
 function stripDiacritics(s) { return (s || '').normalize('NFD').replace(/[̀-ͯ]/g, ''); }
 function normName(s) { return stripDiacritics(s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); }
@@ -933,7 +943,7 @@ function mergeContacts(list) {
   // Keep the quick-merge ID and primary internal metadata. The same conservative
   // consolidation rules now apply to quick, bulk and interactive merges.
   return Object.assign({ id: list[0].id }, resolved.contact, {
-    props: list[0].props.filter(p => WRITE_SKIP.includes(p.name)).map(cloneProp).concat(resolved.contact.props)
+    props: meaningfulProps(list[0].props).filter(p => WRITE_SKIP.includes(p.name)).map(cloneProp).concat(resolved.contact.props)
   });
 }
 
@@ -951,11 +961,11 @@ function orderProps(props) {
 // The interactive editor works on private copies, never the originals.
 function createMergeDraft(list, interactive = true) {
   const draft = list.map(c => {
-    const props = orderProps(c.props).map(p => Object.assign(cloneProp(p), { included: !isEmptyHTMLNote(p) }));
+    const props = orderProps(meaningfulProps(c.props)).map(p => Object.assign(cloneProp(p), { included: !isEmptyHTMLNote(p) || hasDataParameters(p) }));
     // Make it possible to supply missing names without altering the input card.
     for (const name of ['FN', 'N']) {
       if (!props.some(p => p.name === name)) {
-        props.unshift({ group: null, name, params: {}, value: '', binary: false, included: true });
+        props.unshift({ group: null, name, params: {}, value: '', binary: false, included: false });
       }
     }
     return { id: c.id, originalName: contactName(c), sourceFiles: (c.sourceFiles || []).slice(), props: orderProps(props) };
@@ -974,7 +984,7 @@ function exactPropSig(p) {
 // not its arbitrary identifier, so different custom labels stay independent.
 function selectionKey(card, prop) {
   const localSig = p => exactPropSig(Object.assign({}, p, { group: null }));
-  const companions = prop.group ? card.props.filter(p => p !== prop && p.group === prop.group)
+  const companions = prop.group ? card.props.filter(p => p !== prop && p.group === prop.group && hasPropertyContent(p, card.props))
     .map(localSig).sort() : [];
   return JSON.stringify([localSig(prop), companions]);
 }
@@ -983,10 +993,10 @@ function isNameProp(p) {
   return p.name === 'FN' || p.name === 'N';
 }
 
-function nameCandidates(draft, name, omittedKey) {
+function nameCandidates(draft, name, omittedKey, metadataOnly = false) {
   const candidates = new Map();
   draft.forEach((card, i) => card.props.forEach(p => {
-    if (p.name !== name || !nonemptyMergeProp(p)) return;
+    if (p.name !== name || !(metadataOnly ? !hasPropertyValue(p) && hasDataParameters(p) : hasPropertyValue(p))) return;
     const key = selectionKey(card, p);
     if (key === omittedKey) return;
     if (!candidates.has(key)) candidates.set(key, new Set());
@@ -997,7 +1007,7 @@ function nameCandidates(draft, name, omittedKey) {
 }
 
 function selectPreferredName(draft, name, omittedKey) {
-  const candidate = nameCandidates(draft, name, omittedKey)[0];
+  const candidate = nameCandidates(draft, name, omittedKey)[0] || nameCandidates(draft, name, omittedKey, true)[0];
   const key = candidate && candidate[0];
   draft.forEach(card => card.props.forEach(p => {
     if (p.name === name) p.included = !!key && selectionKey(card, p) === key;
@@ -1007,6 +1017,7 @@ function selectPreferredName(draft, name, omittedKey) {
 function setMergeFieldIncluded(draft, cardIndex, propIndex, included) {
   const card = draft[cardIndex];
   const prop = card.props[propIndex];
+  if (included && !hasPropertyContent(prop, card.props, p => p === prop || p.included)) return;
   const key = selectionKey(card, prop);
   draft.forEach(c => c.props.forEach(p => {
     if (p.name !== prop.name) return;
@@ -1022,7 +1033,8 @@ function synchronizeMergeSelection(draft, cardIndex, propIndex) {
   const prop = draft[cardIndex].props[propIndex];
   if (isNameProp(prop)) {
     // Editing a name is an explicit choice of that value.
-    setMergeFieldIncluded(draft, cardIndex, propIndex, true);
+    if (hasPropertyContent(prop, draft[cardIndex].props)) setMergeFieldIncluded(draft, cardIndex, propIndex, true);
+    else if (prop.included) setMergeFieldIncluded(draft, cardIndex, propIndex, false);
     return;
   }
   // An edit can make two previously distinct fields (or groups) identical.
@@ -1073,7 +1085,9 @@ function buildMergeRows(draft) {
     const remaining = draft.map(() => []);
     draft.forEach((card, i) => card.props.forEach((p, j) => {
       if (p.name !== name) return;
-      const key = isLabeledProp(p) ? JSON.stringify(labeledValueKey(p, context)) :
+      const key = isLabeledProp(p) ? JSON.stringify(hasPropertyValue(p) ? labeledValueKey(p, context) :
+        ['metadata-only', metadataSignature(p, card.props.filter(other => p.group && other !== p && other.group === p.group &&
+          hasPropertyContent(other, card.props)).map(prop => ({ prop })))]) :
         p.name === 'PHOTO' ? exactPropSig(Object.assign({}, p, { group: null })) : JSON.stringify([p.value, p.binary]);
       if (!buckets.has(key)) buckets.set(key, draft.map(() => []));
       buckets.get(key)[i].push(j);
@@ -1123,10 +1137,30 @@ function isEmptyHTMLNote(p) {
   return remainder === '';
 }
 
-function nonemptyMergeProp(p) {
-  return p.name === 'N'
-    ? splitUnescaped(p.value, ';').some(part => unescapeText(part).trim())
-    : !!p.value.trim();
+// Distinguish a missing value from a value with useful information in a
+// parameter or a grouped formatted address. Known formatting/selection
+// parameters alone (e.g. TYPE=WORK) do not make a blank value meaningful.
+const FORMATTING_PARAMS = new Set([
+  'TYPE', 'PREF', 'VALUE', 'ENCODING', 'CHARSET', 'LANGUAGE', 'MEDIATYPE',
+  'FMTTYPE', 'ALTID', 'PID', 'CALSCALE'
+]);
+
+function hasPropertyValue(p) {
+  if (!p.value.trim()) return false;
+  if (p.binary) return true;
+  if (STRUCTURED_PROPS.includes(p.name)) {
+    return splitUnescaped(p.value, ';').some(part =>
+      (p.name === 'ORG' ? [part] : splitUnescaped(part, ',')).some(value => unescapeText(value).trim()));
+  }
+  // vCard 4 GENDER has two optional components. Explicit N/U and a
+  // free-text identity are meaningful, even when the first part is empty.
+  if (p.name === 'GENDER') return p.value.split(';').some(part => part.trim());
+  return true;
+}
+
+function hasDataParameters(p) {
+  return Object.entries(p.params).some(([key, values]) =>
+    !FORMATTING_PARAMS.has(key) && values.some(v => v.trim()));
 }
 
 const LABELED_PROPS = ['TEL', 'EMAIL', 'ADR'];
@@ -1136,21 +1170,45 @@ function isLabeledProp(p) {
   return LABELED_PROPS.includes(p.name) && !p.binary;
 }
 
+function hasPropertyContent(p, props = [], available = () => true) {
+  return hasPropertyValue(p) || hasDataParameters(p) ||
+    (p.name === 'ADR' && !!p.group && props.some(other =>
+      other.group === p.group && other.name === 'LABEL' && available(other) && hasPropertyValue(other)));
+}
+
+function groupOwners(props, label) {
+  if (!label.group || !GROUP_LABEL_PROPS.includes(label.name)) return [];
+  // A vCard LABEL is a formatted postal address, not just a custom TYPE
+  // label. Associate it with an ADR owner, if present.
+  return props.filter(other => other.group === label.group &&
+    (label.name === 'LABEL' ? other.name === 'ADR' : !GROUP_LABEL_PROPS.includes(other.name)));
+}
+
+function meaningfulProps(props, available = () => true) {
+  const kept = props.filter(p => available(p) && hasPropertyContent(p, props, available));
+  const members = new Set(kept);
+  return kept.filter(p => {
+    const owners = groupOwners(props, p);
+    return !owners.length || owners.some(owner => members.has(owner));
+  });
+}
+
 function isOrphanedLabel(card, p) {
-  if (!p.group || !GROUP_LABEL_PROPS.includes(p.name)) return false;
-  const owners = card.props.filter(other => other.group === p.group && !GROUP_LABEL_PROPS.includes(other.name));
-  return owners.length > 0 && !owners.some(other => other.included);
+  const owners = groupOwners(card.props, p);
+  return owners.length > 0 && !owners.some(owner =>
+    owner.included && hasPropertyContent(owner, card.props, other => other.included));
 }
 
 function editDraftProps(card, preferredPhotoKey) {
+  const kept = new Set(meaningfulProps(card.props, p => p.included));
   const entries = card.props.map((prop, propIndex) => ({ prop, propIndex, cardIndex: 0 }))
-    .filter(e => e.prop.included && !isOrphanedLabel(card, e.prop));
+    .filter(e => kept.has(e.prop));
   return preferPhoto(entries, preferredPhotoKey).map(e => cloneProp(e.prop));
 }
 
 function createEditDraft(c) {
   return { id: c.id, sourceFiles: (c.sourceFiles || []).slice(),
-    props: orderProps(c.props).map(p => Object.assign(cloneProp(p), { included: true })) };
+    props: orderProps(meaningfulProps(c.props)).map(p => Object.assign(cloneProp(p), { included: true })) };
 }
 
 function addCustomLabel(card, propIndex) {
@@ -1209,7 +1267,7 @@ function metadataSignature(p, companions) {
 
 function metadataWeight(p, companions) {
   return nonTypeParams(p).filter(([, values]) => values.some(v => v.trim())).length +
-    companions.filter(e => nonemptyMergeProp(e.prop)).length;
+    companions.filter(e => hasPropertyContent(e.prop)).length;
 }
 
 function sourcePropertyRef(e) {
@@ -1241,15 +1299,20 @@ function consolidateLabeledEntries(entries, statuses, omittedTypes, preferredVar
   const buckets = new Map();
   entries.forEach(e => {
     const p = e.prop;
-    if (!isLabeledProp(p) || !p.value.trim()) return;
+    if (!isLabeledProp(p)) return;
     const members = p.group ? byGroup.get(p.group) : [];
     const companions = members.filter(m => m !== e);
     // Do not discard unrelated grouped properties or remove one owner of a
     // shared label. Complex groups must be reviewed as separate fields.
     if (companions.some(m => !GROUP_LABEL_PROPS.includes(m.prop.name))) return;
-    const key = JSON.stringify([p.name, labeledValueKey(p, context)]);
+    const variant = metadataSignature(p, companions);
+    // Without a literal value the metadata may BE the contact information.
+    // Different formatted-only addresses (or data-bearing extensions on
+    // blank TEL/EMAIL) must never be treated as the same empty value.
+    const valueKey = hasPropertyValue(p) ? labeledValueKey(p, context) : ['metadata-only', variant];
+    const key = JSON.stringify([p.name, valueKey]);
     if (!buckets.has(key)) buckets.set(key, []);
-    buckets.get(key).push({ entry: e, companions, key: metadataSignature(p, companions) });
+    buckets.get(key).push({ entry: e, companions, key: variant });
   });
   const removed = new Set();
   const replacements = new Map();
@@ -1475,6 +1538,8 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
   let entries = [];
   const seen = new Set();
   const singletons = new Map();
+  const nameTemplates = new Map();
+  const hasRealUID = draft.some(card => card.props.some(p => p.included && p.name === 'UID' && hasPropertyValue(p)));
   const claimedGroups = new Set();
   const reservedGroups = new Set(draft.flatMap(c => c.props.map(p => p.group).filter(Boolean)));
   let groupSeq = 0;
@@ -1482,27 +1547,21 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
     // vCard group identifiers are local to a card. Preserve the association
     // between e.g. item1.TEL and item1.X-ABLabel, but avoid collisions.
     const groups = new Map();
+    const available = other => other.included;
+    const kept = new Set(meaningfulProps(card.props, available));
     card.props.forEach((p, propIndex) => {
+      if (!hasPropertyContent(p, card.props, available)) {
+        statuses[cardIndex][propIndex] = 'merge_empty';
+        return;
+      }
       if (!p.included) return;
-      if (isOrphanedLabel(card, p)) {
+      if (!kept.has(p)) {
         statuses[cardIndex][propIndex] = 'merge_orphan_label';
         return;
       }
       if (WRITE_SKIP.includes(p.name)) {
         statuses[cardIndex][propIndex] = 'merge_export_skip';
         return;
-      }
-      if (['FN', 'N', 'UID'].includes(p.name)) {
-        if (!nonemptyMergeProp(p)) {
-          statuses[cardIndex][propIndex] = 'merge_empty';
-          return;
-        }
-        if (singletons.has(p.name)) {
-          statuses[cardIndex][propIndex] = singletons.get(p.name) === selectionKey(card, p)
-            ? 'merge_duplicate' : 'merge_other_singleton';
-          return;
-        }
-        singletons.set(p.name, selectionKey(card, p));
       }
       const prop = cloneProp(p);
       if (prop.group) {
@@ -1515,6 +1574,23 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
           claimedGroups.add(group);
         }
         prop.group = groups.get(prop.group);
+      }
+      if (['FN', 'N', 'UID'].includes(p.name)) {
+        if (!hasPropertyValue(p) && isNameProp(p)) {
+          if (!nameTemplates.has(p.name)) nameTemplates.set(p.name, { prop, cardIndex, propIndex });
+          statuses[cardIndex][propIndex] = 'merge_empty';
+          return;
+        }
+        if (p.name === 'UID' && !hasPropertyValue(p) && hasRealUID) {
+          statuses[cardIndex][propIndex] = 'merge_other_singleton';
+          return;
+        }
+        if (singletons.has(p.name)) {
+          statuses[cardIndex][propIndex] = singletons.get(p.name) === selectionKey(card, p)
+            ? 'merge_duplicate' : 'merge_other_singleton';
+          return;
+        }
+        singletons.set(p.name, selectionKey(card, p));
       }
       const key = exactPropSig(prop);
       if (!isLabeledProp(prop) && seen.has(key)) {
@@ -1529,16 +1605,15 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
   entries = preferPhoto(consolidateLabeledEntries(entries, statuses, omittedTypes, preferredVariants), preferredPhotoKey);
   const fn = entries.find(e => e.prop.name === 'FN');
   const n = entries.find(e => e.prop.name === 'N');
-  const generated = (name, value) => ({ prop: { group: null, name, params: {}, value, binary: false }, cardIndex: null });
-  if (!fn && n) {
-    const parts = splitUnescaped(n.prop.value, ';').map(unescapeText);
-    // N is family;given;additional;prefix;suffix, not display order.
-    entries.push(generated('FN', [parts[3], parts[1], parts[2], parts[0], parts[4]].filter(Boolean).join(' ').trim()));
-  }
-  if (!n && fn) {
-    const parts = fn.prop.value.trim().split(/\s+/);
-    const given = parts.shift() || '';
-    entries.push(generated('N', [parts.join(' '), given, '', '', ''].map(escapeText).join(';')));
+  const generated = (name, other) => {
+    const template = nameTemplates.get(name);
+    if (template) statuses[template.cardIndex][template.propIndex] = 'merge_kept';
+    return { prop: generatedNameProp(name, other, template && template.prop), cardIndex: null };
+  };
+  if (!fn && n) entries.push(generated('FN', n.prop));
+  if (!n && fn) entries.push(generated('N', fn.prop));
+  if (!fn && !n) {
+    for (const name of nameTemplates.keys()) entries.push(generated(name, null));
   }
   return {
     entries,
@@ -1546,6 +1621,38 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
     valid: !!(fn || n),
     contact: { props: orderProps(entries.map(e => e.prop)), trashed: false, sourceFiles: collectSourceFiles(draft) }
   };
+}
+
+function generatedNameValue(name, other) {
+  if (!other) return name === 'N' ? ';;;;' : '';
+  if (name === 'FN') {
+    const parts = splitUnescaped(other.value, ';').map(unescapeText);
+    return [parts[3], parts[1], parts[2], parts[0], parts[4]].filter(Boolean).join(' ').trim();
+  }
+  const parts = other.value.trim().split(/\s+/);
+  const given = parts.shift() || '';
+  return [parts.join(' '), given, '', '', ''].map(escapeText).join(';');
+}
+
+function generatedNameProp(name, other, template) {
+  const prop = template ? cloneProp(template) : { group: null, name, params: {}, value: '', binary: false };
+  prop.value = generatedNameValue(name, other);
+  prop.binary = false;
+  return prop;
+}
+
+function exportProps(contact) {
+  const props = meaningfulProps(contact.props);
+  const fn = props.find(p => p.name === 'FN' && hasPropertyValue(p));
+  const n = props.find(p => p.name === 'N' && hasPropertyValue(p));
+  // Empty FN/N do not compete with real names. Carry any data-bearing
+  // template into a generated name if no actual name of that kind exists.
+  const realUID = props.some(p => p.name === 'UID' && hasPropertyValue(p));
+  const result = props.filter(p => (!isNameProp(p) || hasPropertyValue(p)) &&
+    (p.name !== 'UID' || !realUID || hasPropertyValue(p)));
+  if (!fn) result.push(generatedNameProp('FN', n, props.find(p => p.name === 'FN')));
+  if (!n) result.push(generatedNameProp('N', fn, props.find(p => p.name === 'N')));
+  return result;
 }
 
 // Compare actual draft choices rather than just tracking input events: opening
@@ -1560,7 +1667,7 @@ function editorSnapshot(draft, omittedTypes, preferredPhotoKey, mode, preferredV
     const entries = mode === 'merge' ? resolveInteractiveMerge(draft, omittedTypes).entries :
       draft[0].props.map((prop, propIndex) => ({ prop, propIndex, cardIndex: 0 }))
         .filter(e => e.prop.included);
-    const photos = entries.filter(e => e.prop.name === 'PHOTO');
+    const photos = entries.filter(e => e.prop.name === 'PHOTO' && hasPropertyValue(e.prop));
     // Choosing the original first photo (or a now-omitted photo) is a no-op.
     if (photos.slice(1).some(e => photoEntryKey(e) === preferredPhotoKey)) preferred = preferredPhotoKey;
   }
@@ -1620,7 +1727,7 @@ function serializeVCF(contacts) {
     if (c.trashed) continue;
     out.push('BEGIN:VCARD');
     out.push('VERSION:3.0');
-    for (const p of orderProps(c.props)) {
+    for (const p of orderProps(exportProps(c))) {
       if (WRITE_SKIP.includes(p.name)) continue;
       for (const line of foldLine(serializeProp(p))) out.push(line);
     }
@@ -1638,14 +1745,14 @@ function serializeCSV(contacts) {
   const rows = [[t('csv_name'), t('csv_given'), t('csv_family'), t('csv_phone'), t('csv_email'), t('csv_org'), t('csv_note')]];
   for (const c of contacts) {
     if (c.trashed) continue;
-    const n = getValues(c, 'N');
-    const parts = n.length ? n[0].split(';') : [];
+    const n = getProps(c, 'N').find(hasPropertyValue);
+    const parts = n ? splitUnescaped(n.value, ';').map(unescapeText) : [];
     rows.push([
       contactName(c),
       (parts[1] || '').trim(),
       (parts[0] || '').trim(),
       contactPhones(c).join('; '),
-      getValues(c, 'EMAIL').join('; '),
+      getProps(c, 'EMAIL').filter(hasPropertyValue).map(p => p.value).join('; '),
       contactOrg(c),
       contactNote(c).replace(/\r?\n/g, ' ')
     ]);
@@ -1661,7 +1768,7 @@ function hasNameConflict(list) {
   const structured = new Set();
   list.forEach(c => {
     const fns = getValues(c, 'FN').map(clean).filter(Boolean);
-    const ns = getValues(c, 'N').map(value => splitUnescaped(value, ';').map(part => clean(unescapeText(part))))
+    const ns = getProps(c, 'N').filter(hasPropertyValue).map(p => splitUnescaped(p.value, ';').map(part => clean(unescapeText(part))))
       .filter(parts => parts.some(Boolean));
     fns.forEach(fn => formatted.add(fn));
     ns.forEach(parts => {
@@ -1679,11 +1786,11 @@ function canAutoMergeGroup(g) {
 }
 
 function multiplePhotoContacts(contacts) {
-  return contacts.filter(c => !c.trashed && getProps(c, 'PHOTO').length > 1).length;
+  return contacts.filter(c => !c.trashed && getProps(c, 'PHOTO').filter(hasPropertyValue).length > 1).length;
 }
 
 function csvOmitsLabelsOrPhotos(contacts) {
-  return contacts.some(c => !c.trashed && c.props.some(p => p.name === 'PHOTO' ||
+  return contacts.some(c => !c.trashed && meaningfulProps(c.props).some(p => (p.name === 'PHOTO' && hasPropertyValue(p)) ||
     GROUP_LABEL_PROPS.includes(p.name) || (isLabeledProp(p) && ((p.params.TYPE || []).length || (p.params.PREF || []).length))));
 }
 
@@ -1731,7 +1838,7 @@ function createFileImporter({ setStage, waitForPaint, onReadError, finish }) {
 }
 
 const api = {
-  parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts, createFileImporter,
+  parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts, createFileImporter, hasPropertyValue, hasPropertyContent, meaningfulProps,
   createMergeDraft, resolveInteractiveMerge, chooseMergeVariant, findMergeVariant, preserveMergeMetadataChoice, omitMergeValue, editorSnapshot, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, mergeColumnOrder, createEditDraft, editDraftProps, addCustomLabel,
   photoInfo, photoThumbnailSource, hasNameConflict, canAutoMergeGroup,
   multiplePhotoContacts, csvOmitsLabelsOrPhotos,
@@ -1873,7 +1980,7 @@ function renderContacts() {
       '<td><input type="checkbox" class="sel-check" data-cid="' + esc(c.id) + '"' + (state.selected.has(c.id) ? ' checked' : '') + '></td>' +
       '<td><strong>' + esc(name) + '</strong>' +
       (contactNote(c) ? '<div class="sub">' + esc(contactNote(c).slice(0, 90)) + (contactNote(c).length > 90 ? '…' : '') + '</div>' : '') +
-      '<div class="sub">' + esc(t('sub_fields', contactVersion(c), c.props.length)) + '</div>' +
+      '<div class="sub">' + esc(t('sub_fields', contactVersion(c), meaningfulProps(c.props).length)) + '</div>' +
       '<div class="sub source-files">' + esc(t('source_files') + ': ' + sourceFilesText(c)) + '</div></td>' +
       '<td>' + (labeledFieldHTML(c, 'TEL') || '<span class="sub">–</span>') + '</td>' +
       '<td>' + (labeledFieldHTML(c, 'EMAIL') || '<span class="sub">–</span>') + '</td>' +
@@ -1925,7 +2032,7 @@ function renderDupes() {
         '<div class="top"><input type="checkbox" class="dupe-check" data-gid="' + esc(g.id) + '" data-cid="' + esc(c.id) + '" checked>' +
         '<input type="radio" name="primary-' + esc(g.id) + '" value="' + esc(c.id) + '"' + (i === 0 ? ' checked' : '') + ' title="' + esc(t('keep_primary')) + '">' +
         '<span class="nm">' + esc(name) + '</span></div>' +
-        getProps(c, 'PHOTO').map(p => {
+        getProps(c, 'PHOTO').filter(hasPropertyValue).map(p => {
           const src = photoThumbnailSource(p);
           return src ? '<img class="dupe-photo" loading="lazy" alt="' + esc(t('photo_thumbnail')) + '" src="' + esc(src) + '">' : '';
         }).join('') +
@@ -1935,7 +2042,7 @@ function renderDupes() {
         (contactOrg(c) ? '<dt>' + esc(t('card_org')) + '</dt><dd>' + esc(contactOrg(c)) + '</dd>' : '') +
         (contactNote(c) ? '<dt>' + esc(t('card_note')) + '</dt><dd>' + esc(contactNote(c).slice(0, 140)) + '</dd>' : '') +
         '<dt>' + esc(t('source_files')) + '</dt><dd class="source-files">' + esc(sourceFilesText(c)) + '</dd>' +
-        '<dt>' + esc(t('card_other')) + '</dt><dd>' + esc(t('sub_fields', contactVersion(c), c.props.length)) + '</dd>' +
+        '<dt>' + esc(t('card_other')) + '</dt><dd>' + esc(t('sub_fields', contactVersion(c), meaningfulProps(c.props).length)) + '</dd>' +
         '</dl></div>';
     });
     html += '</div><div class="group-foot">' +
@@ -2006,7 +2113,9 @@ function refreshDraftRows(statuses, entries = []) {
     const keep = row.querySelector('.merge-include');
     const value = row.querySelector('.merge-value');
     if (keep) {
-      keep.checked = p.included;
+      const content = hasPropertyContent(p, card.props, other => other.included);
+      keep.disabled = !content;
+      keep.checked = content && p.included;
       keep.setAttribute('aria-label', t('merge_keep', label));
     }
     if (value) value.setAttribute('aria-label', label);
@@ -2028,7 +2137,8 @@ function updateDraftEditor() {
   if (state.editorMode === 'merge') updateMergePreview();
   else {
     refreshDraftRows(state.mergeDraft.map(card => card.props.map(p =>
-      !p.included ? 'merge_excluded' : isOrphanedLabel(card, p) ? 'merge_orphan_label' : 'merge_kept')));
+      !hasPropertyContent(p, card.props, other => other.included) ? 'merge_empty' :
+        !p.included ? 'merge_excluded' : isOrphanedLabel(card, p) ? 'merge_orphan_label' : 'merge_kept')));
     updatePhotoChoices(editPhotoEntries(state.mergeDraft[0]));
   }
 }
@@ -2193,7 +2303,7 @@ function photoValueHTML(p) {
 function updatePhotoChoices(entries) {
   const panel = document.getElementById('photo-choices');
   if (!panel) return;
-  const photos = entries.filter(e => e.prop.name === 'PHOTO');
+  const photos = entries.filter(e => e.prop.name === 'PHOTO' && hasPropertyValue(e.prop));
   panel.hidden = photos.length < 2;
   panel.innerHTML = photos.length < 2 ? '' : '<h3>' + esc(t('photo_first')) + '</h3>' +
     '<p class="merge-help">' + esc(t('photo_order_help')) + '</p><div class="photo-options">' +
@@ -2257,11 +2367,13 @@ function mergeFieldHTML(p, cardIndex, propIndex) {
   const displayLabel = compact ? mergeCellLabel(p) : label;
   const readonly = WRITE_SKIP.includes(p.name);
   const hint = !compact && { N: 'merge_n_hint', ADR: 'merge_adr_hint', ORG: 'merge_org_hint' }[p.name];
+  const content = hasPropertyContent(p, state.mergeDraft[cardIndex].props, other => other.included);
   const attrs = ' data-merge-card="' + cardIndex + '" data-merge-prop="' + propIndex + '"';
   return '<div class="merge-field" id="merge-field-' + key + '"' + (readonly ? ' hidden' : '') + '>' +
     (readonly ? '<strong class="merge-field-label">' + esc(label) + '</strong>' :
       '<label class="merge-keep"><input type="checkbox" class="merge-include"' + attrs +
-      (p.included ? ' checked' : '') + ' aria-label="' + esc(t('merge_keep', label)) + '"><span class="merge-field-label">' + esc(displayLabel) + '</span>' +
+      (p.included && content ? ' checked' : '') +
+      (!content ? ' disabled' : '') + ' aria-label="' + esc(t('merge_keep', label)) + '"><span class="merge-field-label">' + esc(displayLabel) + '</span>' +
       (compact ? '<span class="merge-status" id="merge-status-' + key + '"></span>' : '') + '</label>') +
     (p.name === 'PHOTO' ? photoValueHTML(p) :
       p.binary || readonly ? '<div class="merge-help">' + esc(mergeValueText(p)) + '</div>' :

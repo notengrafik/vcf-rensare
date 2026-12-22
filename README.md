@@ -45,6 +45,8 @@ In **Suggested duplicates**, choose at least two cards and the primary card. Cli
 
 Explicitly HTML-marked NOTE and X-ALT-NOTE properties (FMTTYPE or MEDIATYPE) that contain only empty formatting wrappers, whitespace and metadata are omitted by default in merges. FMTTYPE is an iCalendar parameter, not a standard vCard parameter; this is a narrow exporter compatibility rule. Meaningful or unfamiliar markup is kept, and the interactive merge can reselect blank HTML notes. Unmerged original contacts and their export are not changed. Imported HTML is never rendered or fetched.
 
+Genuinely empty values, including whitespace-only entries and entirely empty structured fields, are treated as absent in merge/edit dialogs and cleaned VCF/CSV export. While editing, clearing a value leaves the input available for correction but the empty field is not exported. Meaningful parameters (such as an address's LABEL, GEO or TZ, or exporter-specific data) and grouped formatted-address labels are preserved; parameter-only addresses with different actual data are not treated as duplicates. Required FN and N are generated from each other as before when possible; a completely nameless vCard 3.0 export uses structural name placeholders rather than inventing a name. Original imported cards are not changed by opening the editors.
+
 The filename is session-only metadata and does not appear in VCF or CSV. For a merged card it lists all selected source files, not individual field origins. VCF export still uses vCard 3.0 and omits REV and PRODID; it is not guaranteed to be lossless. Keep the original files.
 
 ## Funktioner

@@ -87,6 +87,7 @@ and replacing the inline `NATIONAL_DIALING_PREFIXES` table and source revision i
 | `sv/index.html` · `en/index.html` | Språkstubbar: omdirigerar till `?lang=sv` / `?lang=en` |
 | `exempel-kontakter.vcf` | Exempelfil att prova med – innehåller blandade vCard-versioner och dubbletter |
 | `test-vcf-cleaner.js` | Testsvit för kärnlogiken (parser, dubbletter, sammanslagning, export, i18n) |
+| `test-dialog-scroll.js` | Valfritt webbläsartest för rullning i redigeringsdialoger |
 
 ## Köra testerna
 
@@ -97,6 +98,15 @@ node test-vcf-cleaner.js
 ```
 
 Testsviten extraherar automatiskt JavaScript-kärnan ur `vcf-rensare.html`, så verktyget och testerna kan aldrig gå ur synk.
+
+Optional browser regression test for scroll isolation in the merge and edit dialogs
+(requires Playwright and Chromium only for the test, not for the tool):
+
+```bash
+npm install --no-save --no-package-lock playwright
+npx playwright install chromium
+node test-dialog-scroll.js
+```
 
 ## Licens
 

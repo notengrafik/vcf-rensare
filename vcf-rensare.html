@@ -175,6 +175,14 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-comparison .merge-component-value:hover, .merge-comparison .merge-component-value:focus { resize: vertical; }
 .merge-comparison .merge-component-value:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
 .merge-comparison td.omitted .merge-component-value { color: var(--muted); background: var(--bg); }
+/* Keep the muted omission fill and text, but retain an outline on the
+   components whose contents differ from every retained alternative. */
+.merge-comparison .merge-component-row td.omitted[data-agreement="alternative"] {
+  box-shadow: inset 2px 0 var(--review-value);
+}
+.merge-comparison .merge-component-row td.omitted[data-agreement="alternative"] .merge-component-value {
+  border-color: var(--review-value);
+}
 .merge-comparison .merge-add-org-unit { display: inline-block; margin-left: 4px; padding: 1px 5px; font-size: .72rem; }
 
 .merge-comparison .contact-photo { max-height: 112px; }
@@ -1556,6 +1564,26 @@ function mergeRowReview(draft, indices, statuses, context = draftPhoneContext(dr
   return retainedValues.size > 1 ? 'different' : 'alternative';
 }
 
+// Review individual structured components against the effective retained
+// values, rather than inheriting the severity of the whole-property row.
+// An omitted component is an alternative only if no retained copy in the
+// aligned row has that component. Missing whole fields are not alternatives.
+function mergeComponentReview(draft, indices, statuses, index) {
+  const values = indices.map((j, i) => {
+    const card = draft[i], prop = j === null ? null : card.props[j];
+    return prop && !prop.binary && hasPropertyContent(prop, card.props)
+      ? JSON.stringify(structuredComponentItems(Object.assign({}, prop, {value: normalizedPropertyValue(prop)}), index))
+      : null;
+  });
+  const retained = new Set(values.filter((value, i) =>
+    value !== null && mergeStatusRetained(statuses[i][indices[i]])));
+  return values.map((value, i) => {
+    if (value === null || !retained.size) return 'same';
+    if (mergeStatusRetained(statuses[i][indices[i]])) return retained.size > 1 ? 'different' : 'same';
+    return retained.has(value) ? 'same' : 'alternative';
+  });
+}
+
 function buildMergeRows(draft) {
   const rows = [];
   const visible = draft.flatMap(card => card.props).filter(p => !WRITE_SKIP.includes(p.name));
@@ -2452,7 +2480,7 @@ function createFileImporter({ setStage, waitForPaint, onReadError, finish }) {
 
 const api = {
   parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts, createFileImporter, hasPropertyValue, hasPropertyContent, meaningfulProps,
-  createMergeDraft, resolveInteractiveMerge, chooseMergeVariant, findMergeVariant, preserveMergeMetadataChoice, omitMergeValue, editorSnapshot, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, mergeRowReview, mergeColumnOrder, createEditDraft, editDraftProps, addCustomLabel,
+  createMergeDraft, resolveInteractiveMerge, chooseMergeVariant, findMergeVariant, preserveMergeMetadataChoice, omitMergeValue, editorSnapshot, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, mergeRowReview, mergeComponentReview, mergeColumnOrder, createEditDraft, editDraftProps, addCustomLabel,
   photoInfo, photoThumbnailSource, hasNameConflict, canAutoMergeGroup,
   multiplePhotoContacts, csvOmitsLabelsOrPhotos,
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
@@ -2849,16 +2877,8 @@ function refreshDraftRows(statuses, entries = []) {
         new Set(sources.map(({ prop }) => JSON.stringify(uniqueTypes((prop.params.TYPE || [])
           .map(v => v.toUpperCase())).sort()))).size > 1;
       const componentRows = Array.from(row.closest('tbody').querySelectorAll('tr[data-merge-component]'));
-      const differingComponents = new Set(componentRows.filter(tr => {
-        if (agreement !== 'different') return false;
-        const index = Number(tr.dataset.mergeComponent);
-        const values = new Set(indices.flatMap((j, i) => {
-          const card = state.mergeDraft[i], prop = j === null ? null : card.props[j];
-          return prop && !prop.binary && hasPropertyContent(prop, card.props)
-            ? [JSON.stringify(structuredComponentItems(Object.assign({}, prop, {value: normalizedPropertyValue(prop)}), index))] : [];
-        }));
-        return values.size > 1;
-      }));
+      const componentReviews = new Map(componentRows.map(tr => [tr,
+        mergeComponentReview(state.mergeDraft, indices, statuses, Number(tr.dataset.mergeComponent))]));
       state.mergeColumns.forEach((i, col) => {
         const card = state.mergeDraft[i], j = indices[i];
         const cell = row.cells[col + 1], prop = j === null ? null : card.props[j];
@@ -2904,7 +2924,8 @@ function refreshDraftRows(statuses, entries = []) {
         for (const tr of componentRows) {
           const target = tr.cells[col + 1];
           target.toggleAttribute('data-parameter-only', parameterOnly);
-          if (present && differingComponents.has(tr)) target.dataset.agreement = 'different';
+          const review = componentReviews.get(tr)[i];
+          if (review !== 'same') target.dataset.agreement = review;
           else target.removeAttribute('data-agreement');
         }
       });

@@ -1185,6 +1185,60 @@ eq('decoded quoted-printable is identical to literal UTF-8 name',
   V.buildMergeRows(qpTransport).find(r=>r.name==='FN').agreement, 'same');
 
 console.log('== Structured merge component editing ==');
+// The majority name wins, but the omitted alternative's differing
+// components remain discernible. Empty components are compared as well.
+const componentReviewDraft = V.createMergeDraft([
+  compareCard(['FN:Prof. Dr. Liese Muster','N:Muster;Prof. Dr. Liese;;;',
+    'ADR;TYPE=WORK:;;Old Street;Dresden;;01067;DE','ORG:Example;Old Department']),
+  compareCard(['FN:Prof. Dr. Liese Muster','N:Muster;Liese;;Prof. Dr.;',
+    'ADR;TYPE=WORK:;;New Street;Dresden;;01067;DE','ORG:Example;Current Department']),
+  compareCard(['FN:Prof. Dr. Liese Muster','N:Muster;Liese;;Prof. Dr.;',
+    'ADR;TYPE=WORK:;;New Street;Leipzig;;04109;DE','ORG:Example;Current Department'])
+]);
+const componentReviewRow = name => V.buildMergeRows(componentReviewDraft).find(r=>r.name===name);
+const componentReview = (name, index) => V.mergeComponentReview(componentReviewDraft,
+  componentReviewRow(name).indices, V.resolveInteractiveMerge(componentReviewDraft).statuses, index);
+const selectComponentOwner = (name, cardIndex, included) => V.setMergeFieldIncluded(componentReviewDraft, cardIndex,
+  componentReviewRow(name).indices[cardIndex], included);
+eq('majority structured name is selected',
+  V.getValues(V.resolveInteractiveMerge(componentReviewDraft).contact,'N'), ['Muster;Liese;;Prof. Dr.;']);
+eq('matching family names stay neutral even in rejected source', componentReview('N',0), ['same','same','same']);
+eq('rejected given name is highlighted, retained names are neutral', componentReview('N',1), ['alternative','same','same']);
+eq('rejected blank prefix is highlighted when retained prefix is populated', componentReview('N',3), ['alternative','same','same']);
+eq('identical empty suffixes stay neutral', componentReview('N',4), ['same','same','same']);
+selectComponentOwner('N',0,true);
+eq('choosing the minority reverses component highlighting', componentReview('N',1), ['same','alternative','alternative']);
+eq('rejected nonempty prefixes are highlighted', componentReview('N',3), ['same','alternative','alternative']);
+selectComponentOwner('N',1,true);
+eq('restoring majority restores the component diff', componentReview('N',1), ['alternative','same','same']);
+
+eq('all retained streets with different values get strong emphasis', componentReview('ADR',2), ['different','different','different']);
+selectComponentOwner('ADR',0,false);
+eq('omitted street differs; retained matching streets are neutral', componentReview('ADR',2), ['alternative','same','same']);
+eq('omitted city matching a retained city is neutral even when retained cities disagree', componentReview('ADR',3), ['same','different','different']);
+selectComponentOwner('ADR',2,false);
+eq('both rejected cities are compared to remaining retained city', componentReview('ADR',3), ['same','same','alternative']);
+eq('omitted postal code matching retained one is neutral', componentReview('ADR',5), ['same','same','alternative']);
+selectComponentOwner('ADR',1,false);
+eq('all omitted addresses have omission tint but no retained comparison target', componentReview('ADR',2), ['same','same','same']);
+selectComponentOwner('ADR',1,true);
+selectComponentOwner('ADR',0,true);
+eq('selecting old street restores stronger retained conflict', componentReview('ADR',2), ['different','different','same']);
+
+selectComponentOwner('ORG',0,false);
+eq('omitted organization name is unchanged', componentReview('ORG',0), ['same','same','same']);
+eq('omitted department receives component highlight', componentReview('ORG',1), ['alternative','same','same']);
+
+const missingComponentDraft = V.createMergeDraft([
+  compareCard(['FN:Same','ADR:;;Old  Street;City;;;DE']),
+  compareCard(['FN:Same','ADR:;;Old Street;City;;;DE']),
+  compareCard(['FN:Same'])
+]);
+const missingComponentRow = V.buildMergeRows(missingComponentDraft).find(r=>r.name==='ADR');
+eq('normalized equivalent values and missing whole address are neutral',
+  V.mergeComponentReview(missingComponentDraft, missingComponentRow.indices,
+    V.resolveInteractiveMerge(missingComponentDraft).statuses, 2), ['same','same','same']);
+
 const structuredCard = compareCard([
   'FN:Paul Max Maier',
   String.raw`N:Maier\;Smith;Paul,Max;A\,B;Dr.;;Second surname;III`,

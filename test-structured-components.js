@@ -12,6 +12,75 @@ const file = (name, fn, lines, emailType = '') => ({
     'EMAIL' + (emailType ? ';TYPE=' + emailType : '') + ':paul@example.org', 'NOTE:Same note', ...lines, 'END:VCARD'].join('\r\n'))
 });
 
+// Regression for an automatically rejected title-in-given-name alternative
+// and for manually omitted address/organization alternatives.
+async function testOmittedComponents(page) {
+  await page.goto(pathToFileURL(path.join(__dirname, 'vcf-rensare.html')).href + '?lang=en');
+  const fn = 'Prof. Dr. Liese Muster';
+  await page.locator('#file-input').setInputFiles([
+    file('a.vcf', fn, ['N:Muster;Prof. Dr. Liese;;;',
+      'ADR;TYPE=WORK:;;Old Street;Dresden;;01067;DE', 'ORG:Example;Old Department']),
+    file('b.vcf', fn, ['N:Muster;Liese;;Prof. Dr.;',
+      'ADR;TYPE=WORK:;;New Street;Dresden;;01067;DE', 'ORG:Example;Current Department']),
+    file('c.vcf', fn, ['N:Muster;Liese;;Prof. Dr.;',
+      'ADR;TYPE=WORK:;;New Street;Leipzig;;04109;DE', 'ORG:Example;Current Department'])
+  ]);
+  await page.locator('#tab-dupes').click();
+  await page.getByRole('button', { name: 'Merge selected interactively' }).click();
+  const modal = page.locator('#modal');
+  const group = name => modal.locator('tbody').filter({ has: page.locator('tr[data-merge-name="' + name + '"]') });
+  const n = group('N'), adr = group('ADR'), org = group('ORG');
+  const component = (g, i) => g.locator('tr[data-merge-component="' + i + '"]');
+  const cell = (g, i, col) => component(g,i).locator('td').nth(col);
+  const input = (g, i, col) => cell(g,i,col).locator('textarea');
+  const include = (g, col) => g.locator('.merge-include').nth(col);
+  const agreements = (g, i) => component(g,i).locator('td').evaluateAll(cells => cells.map(c => c.dataset.agreement || 'same'));
+  const bg = el => el.evaluate(e => getComputedStyle(e).backgroundColor);
+  const border = el => el.evaluate(e => getComputedStyle(e).borderTopColor);
+  const color = el => el.evaluate(e => getComputedStyle(e).color);
+  assert.ok(!await include(n,0).isChecked());
+  assert.ok(await include(n,1).isChecked() && await include(n,2).isChecked());
+  assert.deepEqual(await agreements(n,0), ['same','same','same']);
+  assert.deepEqual(await agreements(n,1), ['alternative','same','same']);
+  assert.deepEqual(await agreements(n,3), ['alternative','same','same']);
+  assert.deepEqual(await agreements(n,4), ['same','same','same']);
+
+  await include(adr,0).uncheck();
+  await include(org,0).uncheck();
+  assert.deepEqual(await agreements(adr,2), ['alternative','same','same']);
+  assert.deepEqual(await agreements(adr,3), ['same','different','different']);
+  assert.deepEqual(await agreements(org,0), ['same','same','same']);
+  assert.deepEqual(await agreements(org,1), ['alternative','same','same']);
+
+  for (const scheme of ['light','dark']) {
+    await page.emulateMedia({ colorScheme: scheme });
+    for (const [g, baseIndex, alternativeIndex] of [[n,0,1],[n,0,3],[adr,0,2],[org,0,1]]) {
+      const matched = cell(g,baseIndex,0), alternative = cell(g,alternativeIndex,0);
+      assert.equal(await bg(alternative), await bg(matched), 'Rejected component keeps the omission background');
+      assert.equal(await color(input(g,alternativeIndex,0)), await color(input(g,baseIndex,0)), 'Rejected component text remains muted');
+      assert.notEqual(await border(input(g,alternativeIndex,0)), await border(input(g,baseIndex,0)), 'Differing rejected component has a visible outline');
+      assert.notEqual(await alternative.evaluate(e => getComputedStyle(e).boxShadow), 'none');
+      assert.equal(await matched.evaluate(e => getComputedStyle(e).boxShadow), 'none', 'Matching omitted component has no difference marker');
+    }
+    assert.equal(await border(input(n,1,1)), await border(input(n,0,1)), 'Retained name is not an urgent conflict');
+    assert.equal(await border(input(adr,2,1)), await border(input(adr,0,1)), 'Retained streets agree');
+    assert.notEqual(await bg(cell(adr,3,1)), await bg(cell(adr,0,1)), 'Disagreeing retained cities still have strong emphasis');
+  }
+  await page.emulateMedia({ colorScheme: 'light' });
+
+  // Moving the selection changes which exact components are highlighted.
+  await include(n,0).check();
+  assert.deepEqual(await agreements(n,1), ['same','alternative','alternative']);
+  assert.deepEqual(await agreements(n,3), ['same','alternative','alternative']);
+  await include(n,1).check();
+  assert.deepEqual(await agreements(n,1), ['alternative','same','same']);
+  await include(adr,2).uncheck();
+  assert.deepEqual(await agreements(adr,3), ['same','same','alternative']);
+  assert.deepEqual(await agreements(adr,5), ['same','same','alternative']);
+  await input(adr,2,0).fill('New Street');
+  assert.deepEqual(await agreements(adr,2), ['same','same','same'], 'Correcting a rejected component removes its highlight');
+}
+
 async function run() {
   const browser = await chromium.launch({
     executablePath: process.env.CHROMIUM_EXECUTABLE_PATH || undefined
@@ -167,7 +236,10 @@ async function run() {
     assert.deepEqual(raw('ORG'), [String.raw`Maier GmbH;Sales;Europe;North\; West`]);
     assert.deepEqual(errors, []);
     assert.equal(prompts, 0);
-    console.log('PASS aligned component rows, lists and literal punctuation, whole-property selection and VCF export');
+    await testOmittedComponents(page);
+    assert.deepEqual(errors, []);
+    assert.equal(prompts, 0);
+    console.log('PASS aligned components, lists, export, and retained/omitted component highlights in light and dark modes');
   } finally {
     await browser.close();
   }

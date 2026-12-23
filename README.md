@@ -69,6 +69,8 @@ Optionally copy `vcf-config.example.js` to `vcf-config.js` next to the HTML file
 
 Name tiers and organization tiers are mutually exclusive within their respective categories. Similarity defaults to 0.87 for both and uses normalized Levenshtein similarity. Phone/email matching is unchanged. The duplicate threshold defaults to 3, medium confidence to 3.5 and high confidence to 5; identical names alone therefore suggest review, not automatic merging. Every member of a bulk auto-merge group must be connected by high-confidence phone/email matches, with no name conflicts. Scores must be finite nonnegative numbers (0 disables that match's contribution); similarity must be between 0 and 1 and thresholds must be positive and ordered. Invalid or missing settings fall back to their defaults (an inconsistent threshold ordering restores all three default thresholds).
 
+The first import still runs a complete pairwise comparison. After a merge, edit, deletion, restore or later import, the tool retains pair scores between unchanged contacts and compares only new or changed cards against the active contacts. It rebuilds connected duplicate groups from the retained and new matching edges, so removing a bridge can also split a group. The global country-aware phone context is refreshed: if an international anchor changes the meaning or ambiguity of a national number, those affected contacts are compared again. Group summaries reuse previous pair scores where available; newly joined groups may require additional comparisons between members. The cache keeps scores only for pairs within suggested groups, not for unrelated contacts. Edits to fields unrelated to matching (such as NOTE) and dismissing a suggestion require no new pair scoring.
+
 ## Funktioner
 
 - Parser för vCard 2.1, 3.0 och 4.0 (vikta rader, quoted-printable, grupperade fält som `item1.TEL`, base64-fält som foton)
@@ -116,6 +118,7 @@ and replacing the inline `NATIONAL_DIALING_PREFIXES` table and source revision i
 | `test-parameter-review.js` | Valfritt webbläsartest för tekniska parametrar och parametermarkering |
 | `test-whitespace-review.js` | Valfritt webbläsartest för blankstegsnormalisering och kortaste befintliga värde |
 | `test-merge-progress.js` | Valfritt webbläsartest för sammanslagningsstatus och säker återställning vid fel |
+| `test-duplicate-updates.js` | Valfritt webbläsartest för lokal konfiguration och inkrementell dubblettsökning |
 
 ## Köra testerna
 
@@ -142,6 +145,7 @@ node test-structured-components.js
 node test-parameter-review.js
 node test-whitespace-review.js
 node test-merge-progress.js
+node test-duplicate-updates.js
 ```
 
 ## Licens

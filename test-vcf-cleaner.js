@@ -1662,6 +1662,125 @@ const dt = Date.now() - t0;
 ok('500 kontakter: grupper hittas på rimlig tid (' + dt + ' ms)', dt < 5000);
 eq('rätt antal dubblettgrupper vid 500 kontakter', gMany.length, 100);
 
+{
+console.log('== Incremental duplicate updates ==');
+// The old full search is intentionally retained as an independent oracle
+// for the graph construction and all-pairs scoring on each test step.
+const groupSignature = groups => groups.map(g => ({
+  ids: g.contacts.map(c => c.id), confidence: g.confidence,
+  reasons: g.reasons, autoMergeSafe: g.autoMergeSafe,
+  eligible: V.canAutoMergeGroup(g)
+}));
+function checkIndex(label, cards, previous, config) {
+  const index = V.buildDuplicateIndex(cards, previous, config);
+  eq(label + ': same groups, order, confidence, reasons and safety as fresh scan',
+    groupSignature(index.groups), groupSignature(V.findDuplicateGroups(cards, config)));
+  return index;
+}
+const uniqueCards = Array.from({length:120}, (_, i) => mk('', [], ['person-' + i + '@example.test']));
+const mergeLeft = mk('Merge Pair', [], ['shared@example.test']);
+const mergeRight = mk('Merge Pair', [], ['shared@example.test']);
+let active = [...uniqueCards, mergeLeft, mergeRight];
+let index = checkIndex('initial search', active);
+eq('initial load compares every pair exactly once in a simple list', index.comparisons, active.length * (active.length - 1) / 2);
+eq('cache holds only in-group pairs, not all unrelated pairs', index.pairs.size, 1);
+const newMerged = Object.assign(V.mergeContacts([mergeLeft, mergeRight]), {id:'merged-test'});
+active = [...uniqueCards, newMerged];
+index = checkIndex('interactive merge replaces two originals with new card', active, index);
+eq('merge compares only the new contact against remaining contacts', index.comparisons, 120);
+eq('obsolete edges removed after merging', index.pairs.size, 0);
+newMerged.props.push({name:'NOTE',value:'Edited note',params:{},group:null,binary:false});
+index = checkIndex('in-place note edit', active, index);
+eq('irrelevant edit requires no pair comparisons', index.comparisons, 0);
+const firstEmail = uniqueCards[0].props.find(p => p.name === 'EMAIL').value;
+newMerged.props.find(p => p.name === 'EMAIL').value = firstEmail.toUpperCase();
+index = checkIndex('editing email creates new duplicate', active, index);
+eq('new duplicate found after editing', index.groups.length, 1);
+eq('only changed contact compared after email edit', index.comparisons, 120);
+newMerged.props.find(p => p.name === 'EMAIL').value = firstEmail;
+index = checkIndex('equivalent normalized edit', active, index);
+eq('formatting-only email edit requires no pair comparisons', index.comparisons, 0);
+active = active.map(c => c.id === newMerged.id ? {...c, sourceFiles:['different.vcf']} : c);
+index = checkIndex('replacement object with same comparison fields', active, index);
+ok('group references updated card object', index.groups[0].contacts.includes(active[active.length-1]));
+eq('replacing nonmatching metadata requires no comparison', index.comparisons, 0);
+index = checkIndex('language-independent cached reasons', active, index);
+V.setLang('en');
+index = checkIndex('language switch', active, index);
+eq('language switch needs no comparisons', index.comparisons, 0);
+ok('cached reasons translated in current language', index.groups[0].reasons.includes(V.t('reason_email')));
+V.setLang('sv');
+index = checkIndex('config change forces full scan', active, index, V.resolveDuplicateConfig({scores:{emailExact:0}}));
+eq('changed scoring removed duplicate suggestion', index.groups.length, 0);
+
+// Transitive groups split on removal of their only linking card; restoring
+// it or editing another card to bridge distinct groups must join them again.
+const chainA = mk('Alpha', [], ['one@x.test']);
+const chainB = mk('Beta', [], ['one@x.test','two@x.test']);
+const chainC = mk('Gamma', [], ['two@x.test']);
+const chainD = mk('Delta', [], ['three@x.test']);
+const chainE = mk('Epsilon', [], ['three@x.test']);
+const chain = [chainA,chainB,chainC,chainD,chainE];
+let graph = checkIndex('transitive group and separate pair', chain);
+eq('two separate components', graph.groups.length, 2);
+chainB.trashed = true;
+graph = checkIndex('trashing bridge splits component', chain, graph);
+eq('only untouched group remains', graph.groups.length, 1);
+eq('deletion without phone ambiguity needs no pair scoring', graph.comparisons, 0);
+chainB.trashed = false;
+graph = checkIndex('restoring bridge', chain, graph);
+eq('restored bridge rejoins component', graph.groups.length, 2);
+chainC.props.push({name:'EMAIL',value:'three@x.test',params:{},group:null,binary:false});
+graph = checkIndex('edit joins two previously distinct groups', chain, graph);
+eq('all contacts now connected', graph.groups[0].contacts.length, 5);
+graph = checkIndex('permanent bridge deletion', chain.filter(c => c !== chainC), graph);
+eq('deletion separates the two groups', graph.groups.length, 2);
+
+// Global context changes can affect *unchanged* national-number contacts.
+const domestic = mk('Alpha', ['0123456789'], []);
+const german = mk('Beta', ['+49123456789'], []);
+const british = mk('Gamma', ['+44123456789'], []);
+let phones = checkIndex('initial unique national anchor', [domestic,german]);
+eq('national and international match', phones.groups.length, 1);
+phones = checkIndex('additional import makes old number ambiguous', [domestic,german,british], phones);
+eq('previous match disappears without editing either old card', phones.groups.length, 0);
+british.trashed = true;
+phones = checkIndex('trashing international anchor resolves ambiguity', [domestic,german,british], phones);
+eq('old match reappears', phones.groups.length, 1);
+british.trashed = false;
+phones = checkIndex('restoring anchor invalidates old match again', [domestic,german,british], phones);
+eq('restoration introduces ambiguity', phones.groups.length, 0);
+british.props.find(p => p.name === 'TEL').value = '+44123456780';
+phones = checkIndex('editing anchor resolves ambiguity', [domestic,german,british], phones);
+eq('edit restores national match', phones.groups.length, 1);
+phones = checkIndex('quick merge retains primary ID with changed phone values',
+  [V.mergeContacts([domestic,german]),british], phones);
+eq('merged-away group disappears', phones.groups.length, 0);
+checkIndex('no stable ID fallback', [{props:chainA.props},{props:chainB.props}], phones);
+checkIndex('duplicate ID fallback', [chainA,chainA], phones);
+
+// Deterministic sequence mixing ordinary edits, trash/restore, additions
+// and removals, with both phone and email edges and overlapping names/orgs.
+let seed = 120997;
+const random = n => { seed = (Math.imul(seed,1664525) + 1013904223) >>> 0; return seed % n; };
+const randomCard = () => mk(['Anna Svensson','Anni Svensson','Peter Bauer','Paul Maier',''][random(5)],
+  [['0123456789'],['+49123456789'],['+44123456789'],['0701112233'],[]][random(5)],
+  random(3) ? ['address' + random(8) + '@x.test'] : [],
+  ['Muster Maschinenbau','Muster Maschinenbaus','Example',''][random(4)]);
+let sample = Array.from({length:20}, randomCard);
+let sampleIndex = checkIndex('mixed fixture initial scan', sample);
+for (let step = 0; step < 40; step++) {
+  const at = random(sample.length), choice = random(5);
+  if (choice === 0) sample.push(randomCard());
+  else if (choice === 1 && sample.length > 1) sample.splice(at, 1);
+  else if (choice === 2) sample[at].trashed = !sample[at].trashed;
+  else if (choice === 3) sample[at].props = randomCard().props;
+  else sample.reverse();
+  sampleIndex = checkIndex('mixed update ' + step, sample, sampleIndex);
+}
+
+}
+
 async function testFileImportLifecycle() {
   console.log('== Loading and queued imports ==');
   const stages = [], paints = [], read = [], errors = [], results = [];

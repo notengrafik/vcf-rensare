@@ -1221,6 +1221,92 @@ function findDuplicateGroups(contacts, config = duplicateConfig) {
   return groups;
 }
 
+// The cache is keyed by stable contact IDs, never by list position. Keep
+// normalized snapshots so in-place edits and global phone-context changes
+// are noticed even when the contact object itself has not changed.
+function sameDuplicateKey(a, b) {
+  const equalSet = (x, y) => x.size === y.size && [...x].every(value => y.has(value));
+  return !!a && a.name === b.name && a.org === b.org &&
+    equalSet(a.emails, b.emails) && equalSet(a.phones, b.phones);
+}
+
+function buildDuplicateIndex(contacts, previous = null, config = duplicateConfig) {
+  const items = contacts.filter(c => !c.trashed);
+  const context = buildPhoneMatchContext(items.flatMap(contactPhones));
+  const stableIds = items.every(c => typeof c.id === 'string' && c.id) &&
+    new Set(items.map(c => c.id)).size === items.length;
+  const ids = items.map((c, i) => stableIds ? c.id : String(i));
+  if (!stableIds || !previous || !previous.stableIds || previous.config !== config) previous = null;
+  const positions = new Map(ids.map((id, i) => [id, i]));
+  const keys = new Map(items.map((c, i) => [ids[i], contactKey(c, context)]));
+  const dirty = new Set(ids.filter(id => !previous || !sameDuplicateKey(previous.keys.get(id), keys.get(id))));
+  const pairs = new Map();
+  const pairId = (a, b) => JSON.stringify(a < b ? [a, b] : [b, a]);
+  let comparisons = 0;
+  const compare = (a, b) => {
+    comparisons++;
+    return scoreContactPair(keys.get(a), keys.get(b), config);
+  };
+  const parent = ids.map((_, i) => i);
+  const find = i => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  const link = (a, b) => {
+    const x = find(positions.get(a)), y = find(positions.get(b));
+    if (x !== y) parent[y] = x;
+  };
+  const qualifies = result => result.score >= config.thresholds.duplicate;
+
+  // Keep existing qualifying edges between unchanged, active contacts.
+  // Removing edges before rebuilding connected components allows groups
+  // to split when a merged/deleted contact was their only bridge.
+  if (previous) {
+    for (const [key, record] of previous.pairs) {
+      const { a, b, result } = record;
+      if (!positions.has(a) || !positions.has(b) || dirty.has(a) || dirty.has(b)) continue;
+      if (qualifies(result)) {
+        pairs.set(key, record);
+        link(a, b);
+      }
+    }
+  }
+
+  // With no prior index all contacts are dirty: the initial load still
+  // performs the full all-pairs search. Thereafter visit only pairs with
+  // a changed/new endpoint, including any affected by phone ambiguity.
+  for (const a of dirty) {
+    for (const b of ids) {
+      if (a === b || (dirty.has(b) && positions.get(a) > positions.get(b))) continue;
+      const result = compare(a, b);
+      if (qualifies(result)) {
+        pairs.set(pairId(a, b), { a, b, result });
+        link(a, b);
+      }
+    }
+  }
+  const buckets = new Map();
+  ids.forEach((id, i) => {
+    const root = find(i);
+    if (!buckets.has(root)) buckets.set(root, []);
+    buckets.get(root).push(id);
+  });
+  const groups = [];
+  for (const members of buckets.values()) {
+    if (members.length < 2) continue;
+    const getPair = (i, j) => {
+      const a = members[i], b = members[j], key = pairId(a, b);
+      let record = pairs.get(key);
+      // The summary includes below-threshold pairs within a group.
+      // Reuse those too, but do not keep unrelated nonmatching pairs.
+      if (!record && previous && !dirty.has(a) && !dirty.has(b)) record = previous.pairs.get(key);
+      if (!record) record = { a, b, result: compare(a, b) };
+      pairs.set(key, record);
+      return record.result;
+    };
+    groups.push(summarizeDuplicateGroup(members.map(id => items[positions.get(id)]), getPair, config));
+  }
+  groups.sort((a, b) => (b.contacts.length - a.contacts.length) || (b.confidence === 'high' ? 1 : -1));
+  return { stableIds, config, keys, pairs, groups, comparisons };
+}
+
 function cloneProp(p) {
   return { group: p.group || null, name: p.name, params: Object.fromEntries(Object.entries(p.params).map(([k, values]) => [k, values.slice()])), value: p.value, binary: !!p.binary };
 }
@@ -2547,7 +2633,7 @@ function createFileImporter({ setStage, waitForPaint, onReadError, finish }) {
 }
 
 const api = {
-  parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts, createFileImporter, hasPropertyValue, hasPropertyContent, meaningfulProps,
+  parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, buildDuplicateIndex, mergeContacts, createFileImporter, hasPropertyValue, hasPropertyContent, meaningfulProps,
   createMergeDraft, resolveInteractiveMerge, chooseMergeVariant, findMergeVariant, preserveMergeMetadataChoice, omitMergeValue, editorSnapshot, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, mergeRowReview, mergeComponentReview, mergeColumnOrder, createEditDraft, editDraftProps, addCustomLabel,
   photoInfo, photoThumbnailSource, hasNameConflict, canAutoMergeGroup,
   multiplePhotoContacts, csvOmitsLabelsOrPhotos,
@@ -2565,6 +2651,7 @@ if (typeof document === 'undefined' || typeof window === 'undefined') return;
 const state = {
   contacts: [],
   groups: [],
+  duplicateIndex: null,
   dismissed: new Set(),
   view: 'contacts',
   search: '',
@@ -2608,8 +2695,8 @@ function trashContacts() {
 }
 
 function recompute() {
-  const groups = findDuplicateGroups(activeContacts());
-  state.groups = groups.filter(g => !state.dismissed.has(groupKey(g)));
+  state.duplicateIndex = buildDuplicateIndex(activeContacts(), state.duplicateIndex);
+  state.groups = state.duplicateIndex.groups.filter(g => !state.dismissed.has(groupKey(g)));
   render();
 }
 
@@ -3444,7 +3531,7 @@ async function commitInteractiveMerge() {
     // until the refreshed list succeeds so a failed refresh can be retried
     // without losing the draft or duplicating the merged contact.
     const merged = Object.assign({ id: 'c' + (++contactSeq) }, resolved.contact);
-    previous = { contacts: state.contacts, groups: state.groups, selected: state.selected };
+    previous = { contacts: state.contacts, groups: state.groups, duplicateIndex: state.duplicateIndex, selected: state.selected };
     state.contacts = state.contacts.map(c => ids.has(c.id) ? Object.assign({}, c, { trashed: true }) : c).concat(merged);
     state.selected = new Set(Array.from(state.selected).filter(id => !ids.has(id)));
     recompute();

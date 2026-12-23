@@ -672,9 +672,9 @@ const separateUIDs = V.createMergeDraft([
   labeledCard(['UID:first-id','UID:second-id']), labeledCard(['UID:first-id'])
 ]);
 const separateUIDRows = V.buildMergeRows(separateUIDs).filter(r => r.name === 'UID');
-eq('different singleton values on separate rows remain visible alternatives',
+eq('UID differences on separate rows need no review',
   separateUIDRows.map(r => V.mergeRowReview(separateUIDs, r.indices, V.resolveInteractiveMerge(separateUIDs).statuses)),
-  ['alternative','alternative']);
+  ['same','same']);
 const reviewAmbiguous = V.createMergeDraft(phoneCards(['0123456789','+49 123456789','+44 123456789']));
 const reviewAmbiguousRow = V.buildMergeRows(reviewAmbiguous).find(r => r.name === 'TEL');
 eq('ambiguous retained numbers are a real disagreement',
@@ -925,6 +925,78 @@ eq('preserve one metadata-bearing UID when no actual UID exists', V.getProps(V.r
 const multiUID = V.createMergeDraft([labeledCard(['UID:first','UID:second']),labeledCard(['UID:third'])]);
 eq('multiple UID properties in one source also use exclusive selection',
   multiUID.flatMap(c => c.props.filter(p => p.name === 'UID').map(p => p.included)), [true,false,false]);
+
+console.log('== Automatic sort keys ==');
+const sortCards = [
+  compareCard(['FN:Paul Maier','N:Maier;Paul;;;','SORT-STRING:Paul Maier']),
+  compareCard(['FN:Paul Max Maier','N:Maier;Paul;Max;;','SORT-STRING:Paul Max Maier']),
+  compareCard(['FN:Paul Max Maier','N:Maier;Paul;Max;;','SORT-STRING:Paul Max Maier'])
+];
+const sortOriginals = JSON.stringify(sortCards);
+const sortDraft = V.createMergeDraft(sortCards);
+const sortIndex = (d, i, name) => d[i].props.findIndex(p => p.name === name);
+const sortValues = d => V.getValues(V.resolveInteractiveMerge(d).contact, 'SORT-STRING');
+const sortChecks = d => d.map(c => c.props.filter(p => p.name === 'SORT-STRING').map(p => p.included));
+eq('majority FN and linked sort string agree', sortValues(sortDraft), ['Paul Max Maier']);
+eq('matching sort variants select together with name', sortChecks(sortDraft), [[false],[true],[true]]);
+eq('redundant sort rows do not raise a disagreement',
+  V.buildMergeRows(sortDraft).filter(r => r.name === 'SORT-STRING').map(r => V.mergeRowReview(sortDraft, r.indices)), ['same']);
+V.setMergeFieldIncluded(sortDraft, 0, sortIndex(sortDraft,0,'FN'), true);
+eq('choosing different FN switches sort string', sortValues(sortDraft), ['Paul Maier']);
+eq('selecting name unchecks stale mirror', sortChecks(sortDraft), [[true],[false],[false]]);
+const editSortName = (d, i, name, value) => {
+  const j = sortIndex(d, i, name);
+  d[i].props[j].value = value;
+  V.synchronizeMergeSelection(d, i, j);
+};
+editSortName(sortDraft, 0, 'FN', 'Paul M. Maier');
+eq('editing FN updates mirrored sort string', sortValues(sortDraft), ['Paul M. Maier']);
+eq('serialized merge contains one updated sort string',
+  V.getValues(V.parseVCF(V.serializeVCF([V.resolveInteractiveMerge(sortDraft).contact]))[0],'SORT-STRING'), ['Paul M. Maier']);
+eq('original contacts remain unchanged', JSON.stringify(sortCards), sortOriginals);
+eq('quick merge retains primary name and corresponding sort string',
+  V.getValues(V.mergeContacts(sortCards),'SORT-STRING'), ['Paul Maier']);
+const missingSort = V.createMergeDraft([
+  compareCard(['FN:Paul Maier','SORT-STRING:Paul Maier']),
+  compareCard(['FN:Paul Max Maier'])
+]);
+V.setMergeFieldIncluded(missingSort, 1, sortIndex(missingSort, 1, 'FN'), true);
+eq('a stale mirror does not survive selecting a name without sort key', sortValues(missingSort), []);
+const customSort = V.createMergeDraft([
+  compareCard(['FN:Paul Maier','SORT-STRING:Maier, Paul']),
+  compareCard(['FN:Paul Max Maier','SORT-STRING:Maier, Paul Max']),
+  compareCard(['FN:Paul Max Maier','SORT-STRING:Paul Max Maier'])
+]);
+eq('independent sort key from chosen name source wins', sortValues(customSort), ['Maier, Paul Max']);
+eq('independent sort keys are exclusive', sortChecks(customSort), [[false],[true],[false]]);
+V.setMergeFieldIncluded(customSort, 0, sortIndex(customSort,0,'SORT-STRING'), true);
+eq('manual sort key override retained', sortValues(customSort), ['Maier, Paul']);
+editSortName(customSort, 0, 'SORT-STRING', 'Maier P.');
+eq('editing sort key selects corrected custom value', sortValues(customSort), ['Maier P.']);
+V.setMergeFieldIncluded(customSort, 0, sortIndex(customSort,0,'SORT-STRING'), false);
+eq('sort key can be omitted', sortValues(customSort), []);
+V.setMergeFieldIncluded(customSort, 1, sortIndex(customSort,1,'FN'), true);
+eq('a name choice restores its corresponding custom sort key', sortValues(customSort), ['Maier, Paul Max']);
+const independentSort = V.createMergeDraft([
+  compareCard(['FN:Paul Maier']), compareCard(['FN:Paul Maier','SORT-STRING:Maier'])
+]);
+eq('only custom sort key is preserved', sortValues(independentSort), ['Maier']);
+const nSort = V.createMergeDraft([
+  compareCard(['N:Maier;Paul;;;','SORT-STRING:Paul Maier'])
+]);
+eq('sort string can mirror generated FN when FN is missing', sortValues(nSort), ['Paul Maier']);
+editSortName(nSort, 0, 'N', 'Maier;Paul;Max;;');
+eq('editing N updates mirror of generated FN', sortValues(nSort), ['Paul Max Maier']);
+editSortName(nSort, 0, 'FN', 'P. M. Maier');
+eq('supplied FN replaces generated name for its mirror', sortValues(nSort), ['P. M. Maier']);
+const editedSort = V.createMergeDraft(sortCards);
+editSortName(editedSort, 1, 'SORT-STRING', 'Maier, Paul Max');
+eq('editing a redundant key to differ detaches it', sortValues(editedSort), ['Maier, Paul Max']);
+eq('detached key remains reviewable', editedSort[1].props[sortIndex(editedSort,1,'SORT-STRING')].sortNameIndex, undefined);
+const malformedSort = V.createMergeDraft([
+  compareCard(['FN:Paul Maier','SORT-STRING:Paul Maier','SORT-STRING:Maier','SORT-STRING:Paul'])
+]);
+eq('multiple sort strings consolidate to one meaningful sort key', sortValues(malformedSort), ['Maier']);
 
 ok('empty photo alone does not count towards multiple-photo notices', V.multiplePhotoContacts([labeledCard([
   'PHOTO;ENCODING=b;TYPE=PNG:', 'PHOTO;VALUE=URI:https://example.invalid/photo.png'])]) === 0);

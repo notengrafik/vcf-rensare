@@ -1025,6 +1025,10 @@ function createMergeDraft(list, interactive = true) {
     for (const name of ['FN', 'N']) selectPreferredName(draft, name);
     selectPreferredUID(draft);
   }
+  draft.forEach(card => card.props.forEach(p => {
+    if (p.name === 'SORT-STRING') linkSortString(card, p);
+  }));
+  syncSortStrings(draft);
   return draft;
 }
 
@@ -1066,7 +1070,7 @@ function isNameProp(p) {
 }
 
 function isSingletonMergeProp(p) {
-  return isNameProp(p) || p.name === 'UID';
+  return isNameProp(p) || ['UID', 'SORT-STRING'].includes(p.name);
 }
 
 function nameCandidates(draft, name, omittedKey, metadataOnly = false, context) {
@@ -1105,6 +1109,66 @@ function selectPreferredUID(draft, available = () => true, context = draftPhoneC
   }));
 }
 
+// vCard 3 SORT-STRING is an optional sort key. A key that simply repeats
+// its source's formatted name carries no independent sorting information.
+// Keep the link only in the private draft, using stable property indices.
+function sortNameValue(p) {
+  return p && !p.binary && hasPropertyValue(p)
+    ? (p.name === 'N' ? generatedNameValue('FN', p) : p.value) : '';
+}
+
+function linkSortString(card, prop) {
+  delete prop.sortNameIndex;
+  if (prop.binary || !hasPropertyValue(prop)) return;
+  const names = card.props.filter(p => p.name === 'FN' && sortNameValue(p));
+  const candidates = names.length ? names : card.props.filter(p => p.name === 'N' && sortNameValue(p));
+  const matching = candidates.find(p => sortNameValue(p) === prop.value);
+  if (matching) prop.sortNameIndex = card.props.indexOf(matching);
+}
+
+function syncSortStrings(draft) {
+  const sources = name => draft.flatMap(card => card.props
+    .filter(p => p.name === name && p.included && hasPropertyValue(p))
+    .map(prop => ({ card, prop })));
+  const winner = sources('FN')[0] || sources('N')[0];
+  const name = winner && sortNameValue(winner.prop);
+  const candidates = [];
+  draft.forEach(card => card.props.forEach(prop => {
+    if (prop.name !== 'SORT-STRING') return;
+    if (prop.sortNameIndex !== undefined) {
+      // If the original FN was absent, a subsequently supplied FN is the
+      // new effective name for that source.
+      const linked = card.props[prop.sortNameIndex];
+      const fn = card.props.find(p => p.name === 'FN' && sortNameValue(p));
+      const n = card.props.find(p => p.name === 'N' && sortNameValue(p));
+      const effective = linked.name === 'FN' && sortNameValue(linked) ? linked :
+        fn || (sortNameValue(linked) ? linked : n);
+      prop.value = sortNameValue(effective);
+    }
+    if (hasPropertyContent(prop, card.props)) candidates.push({ card, prop });
+  }));
+  const custom = e => e.prop.sortNameIndex === undefined;
+  const mirror = e => !custom(e) && !!name && e.prop.value === name;
+  const sameSourceName = e => {
+    const fn = e.card.props.filter(p => p.name === 'FN' && sortNameValue(p));
+    const names = fn.length ? fn : e.card.props.filter(p => p.name === 'N');
+    return !!name && names.some(p => sortNameValue(p) === name);
+  };
+  // Prefer an independent key from the chosen name's source (or another
+  // source with the same name). Otherwise keep a matching mirror or a
+  // reviewable custom key. Never carry a stale mirror from a rejected name.
+  const real = candidates.filter(e => hasPropertyValue(e.prop));
+  const chosen = real.find(e => custom(e) && winner && e.card === winner.card && sameSourceName(e)) ||
+    real.find(e => custom(e) && sameSourceName(e)) ||
+    real.find(mirror) || real.find(custom) || candidates.find(custom);
+  const context = draftPhoneContext(draft);
+  const key = chosen && selectionKey(chosen.card, chosen.prop, context);
+  draft.forEach(card => card.props.forEach(p => {
+    if (p.name === 'SORT-STRING') p.included = !!key && selectionKey(card, p, context) === key &&
+      (p.sortNameIndex === undefined || p.value === name);
+  }));
+}
+
 function setMergeFieldIncluded(draft, cardIndex, propIndex, included) {
   const card = draft[cardIndex];
   const prop = card.props[propIndex];
@@ -1119,14 +1183,17 @@ function setMergeFieldIncluded(draft, cardIndex, propIndex, included) {
   // Removing the selected name chooses the next candidate, just as removing
   // a primary name used to do. All copies of the rejected name stay unchecked.
   if (!included && isNameProp(prop)) selectPreferredName(draft, prop.name, key);
+  if (isNameProp(prop)) syncSortStrings(draft);
 }
 
 function synchronizeMergeSelection(draft, cardIndex, propIndex) {
   const prop = draft[cardIndex].props[propIndex];
   if (isSingletonMergeProp(prop)) {
+    if (prop.name === 'SORT-STRING') linkSortString(draft[cardIndex], prop);
     // Editing a singleton is an explicit choice of that value.
     if (hasPropertyContent(prop, draft[cardIndex].props)) setMergeFieldIncluded(draft, cardIndex, propIndex, true);
     else if (prop.included) setMergeFieldIncluded(draft, cardIndex, propIndex, false);
+    else if (isNameProp(prop)) syncSortStrings(draft);
     return;
   }
   // An edit can make two previously distinct fields (or groups) identical.
@@ -1257,9 +1324,12 @@ function mergeRowReview(draft, indices, statuses, context = draftPhoneContext(dr
     const card = draft[i], prop = j === null ? null : card.props[j];
     return prop && hasPropertyContent(prop, card.props) ? [{ card, prop, i, j }] : [];
   });
+  if (present.length && present[0].prop.name === 'UID') return 'same';
+  if (present.length && present[0].prop.name === 'SORT-STRING' &&
+      present.every(({ prop }) => prop.sortNameIndex !== undefined)) return 'same';
   if (present.length && isSingletonMergeProp(present[0].prop)) {
     if (agreement === 'different') return 'alternative';
-    // Malformed imports can put two distinct UID/FN values in separate
+    // Malformed imports can put two distinct singleton values in separate
     // rows. Keep both choices visible even if each row itself agrees.
     if (agreement === 'same') {
       const name = present[0].prop.name;
@@ -1772,7 +1842,8 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
   const singletons = new Map();
   const comparisonContext = draftPhoneContext(draft);
   const nameTemplates = new Map();
-  const hasRealUID = draft.some(card => card.props.some(p => p.included && p.name === 'UID' && hasPropertyValue(p)));
+  const realTechnical = new Set(draft.flatMap(card => card.props
+    .filter(p => p.included && ['UID', 'SORT-STRING'].includes(p.name) && hasPropertyValue(p)).map(p => p.name)));
   const claimedGroups = new Set();
   const reservedGroups = new Set(draft.flatMap(c => c.props.map(p => p.group).filter(Boolean)));
   let groupSeq = 0;
@@ -1814,7 +1885,7 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
           statuses[cardIndex][propIndex] = 'merge_empty';
           return;
         }
-        if (p.name === 'UID' && !hasPropertyValue(p) && hasRealUID) {
+        if (realTechnical.has(p.name) && !hasPropertyValue(p)) {
           statuses[cardIndex][propIndex] = 'merge_other_singleton';
           return;
         }
@@ -2338,7 +2409,14 @@ function refreshMergeVisibility() {
   const focused = document.activeElement;
   let eligible = 0, hidden = 0;
   document.querySelectorAll('#merge-grid tr[data-merge-indices]').forEach(row => {
-    const hideable = row.dataset.agreement === 'same' && row.dataset.mergeName !== 'N';
+    const name = row.dataset.mergeName;
+    const redundantSort = name === 'SORT-STRING' && JSON.parse(row.dataset.mergeIndices).every((j, i) => {
+      if (j === null) return true;
+      const card = state.mergeDraft[i], prop = card.props[j];
+      return !hasPropertyContent(prop, card.props) || prop.sortNameIndex !== undefined;
+    });
+    const hideable = name === 'UID' || redundantSort ||
+      (row.dataset.agreement === 'same' && !['N', 'SORT-STRING'].includes(name));
     if (hideable) eligible++;
     // A row that becomes non-conflicting during typing stays visible until
     // focus leaves it, so the filter never interrupts an edit.
@@ -2401,7 +2479,11 @@ function refreshDraftRows(statuses, entries = []) {
       keep.checked = content && p.included && !omitted;
       keep.setAttribute('aria-label', t('merge_keep', label));
     }
-    if (value) value.setAttribute('aria-label', label);
+    if (value) {
+      value.setAttribute('aria-label', label);
+      // A linked sort key may have changed because its name was edited.
+      if (p.name === 'SORT-STRING' && value.value !== p.value) value.value = p.value;
+    }
     const variantChoice = row.querySelector('.merge-variant-choice');
     if (variantChoice) {
       const match = findMergeVariant(entries, i, j);

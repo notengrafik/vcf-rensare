@@ -82,11 +82,13 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .dupe-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; padding: 14px 16px; }
 .dupe-card { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--bg); }
 .dupe-card .top { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; }
-.dupe-card .top .nm { font-weight: 700; }
+.dupe-card .top .nm { font-weight: 700; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dupe-card .top .card-trash { flex: none; }
 .dupe-card dl { margin: 0; font-size: .82rem; }
 .dupe-card dt { color: var(--muted); font-size: .7rem; text-transform: uppercase; letter-spacing: .04em; }
 .dupe-card dd { margin: 0 0 5px; word-break: break-word; }
-.group-foot { display: flex; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.group-foot { display: flex; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--line); flex-wrap: wrap; align-items: center; }
+.group-foot .group-trash { margin-left: auto; }
 .trash-row { display: flex; gap: 10px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .trash-row .info { flex: 1; min-width: 0; }
 .trash-row .nm { font-weight: 600; }
@@ -419,6 +421,8 @@ const I18N = {
     merge_stale: 'Kontakterna har ändrats. Öppna sammanslagningen på nytt.',
     discard_changes: 'Du har osparade ändringar. Vill du stänga och förlora dem?',
     dismiss_group: 'Avfärda – inte dubbletter',
+    trash_group: 'Flytta hela gruppen till papperskorgen',
+    toast_group_trashed: '{0} kontakter i gruppen flyttades till papperskorgen.',
     trash_empty: 'Papperskorgen är tom.',
     trash_info: '{0} kontakter i papperskorgen – de exporteras inte.',
     empty_trash: 'Töm papperskorgen permanent',
@@ -579,6 +583,8 @@ const I18N = {
     merge_stale: 'The contacts have changed. Reopen the merge editor.',
     discard_changes: 'You have unsaved changes. Close and discard them?',
     dismiss_group: 'Dismiss – not duplicates',
+    trash_group: 'Trash entire group',
+    toast_group_trashed: '{0} contacts in the group moved to Trash.',
     trash_empty: 'Trash is empty.',
     trash_info: '{0} contacts in trash – they are not exported.',
     empty_trash: 'Empty trash permanently',
@@ -2724,9 +2730,13 @@ function trashContacts() {
   return state.contacts.filter(c => c.trashed);
 }
 
-function recompute() {
+function recompute(preferDuplicates = false) {
   state.duplicateIndex = buildDuplicateIndex(activeContacts(), state.duplicateIndex);
   state.groups = state.duplicateIndex.groups.filter(g => !state.dismissed.has(groupKey(g)));
+  // Imports open the actionable list by default. While working, keep the
+  // chosen tab unless the last duplicate suggestion has disappeared.
+  if (preferDuplicates) state.view = state.groups.length ? 'dupes' : 'contacts';
+  else if (state.view === 'dupes' && !state.groups.length) state.view = 'contacts';
   render();
 }
 
@@ -2861,7 +2871,9 @@ function renderDupes() {
       html += '<div class="dupe-card">' +
         '<div class="top"><input type="checkbox" class="dupe-check" data-gid="' + esc(g.id) + '" data-cid="' + esc(c.id) + '" checked>' +
         '<input type="radio" name="primary-' + esc(g.id) + '" value="' + esc(c.id) + '"' + (i === 0 ? ' checked' : '') + ' title="' + esc(t('keep_primary')) + '">' +
-        '<span class="nm">' + esc(name) + '</span></div>' +
+        '<span class="nm">' + esc(name) + '</span>' +
+        '<button class="small danger card-trash" data-action="trash" data-cid="' + esc(c.id) +
+          '" aria-label="' + esc(t('move_to_trash') + ': ' + name) + '" title="' + esc(t('move_to_trash')) + '">🗑</button></div>' +
         getProps(c, 'PHOTO').filter(hasPropertyValue).map(p => {
           const src = photoThumbnailSource(p);
           return src ? '<img class="dupe-photo" loading="lazy" alt="' + esc(t('photo_thumbnail')) + '" src="' + esc(src) + '">' : '';
@@ -2880,6 +2892,7 @@ function renderDupes() {
       '<button class="' + (needsReview.get(g.id) ? 'primary' : '') + '" data-action="merge-group-interactive" data-gid="' + esc(g.id) + '">' + esc(t('merge_interactive')) + '</button>' +
       '<button data-action="dismiss-group" data-gid="' + esc(g.id) + '">' + esc(t('dismiss_group')) + '</button>' +
       '<span class="merge-help group-name-conflict"' + (hasNameConflict(g.contacts) ? '' : ' hidden') + '>' + esc(t('merge_review_names')) + '</span>' +
+      '<button class="danger group-trash" data-action="trash-group" data-gid="' + esc(g.id) + '">' + esc(t('trash_group')) + '</button>' +
       '</div></div>';
   }
   view.innerHTML = html;
@@ -3562,7 +3575,7 @@ async function commitInteractiveMerge() {
     // until the refreshed list succeeds so a failed refresh can be retried
     // without losing the draft or duplicating the merged contact.
     const merged = Object.assign({ id: 'c' + (++contactSeq) }, resolved.contact);
-    previous = { contacts: state.contacts, groups: state.groups, duplicateIndex: state.duplicateIndex, selected: state.selected };
+    previous = { contacts: state.contacts, groups: state.groups, duplicateIndex: state.duplicateIndex, selected: state.selected, view: state.view };
     state.contacts = state.contacts.map(c => ids.has(c.id) ? Object.assign({}, c, { trashed: true }) : c).concat(merged);
     state.selected = new Set(Array.from(state.selected).filter(id => !ids.has(id)));
     recompute();
@@ -3616,6 +3629,21 @@ function trashContact(cid) {
   state.selected.delete(cid);
   recompute();
   toast(t('toast_trashed'));
+}
+
+function trashGroup(gid) {
+  const group = state.groups.find(g => g.id === gid);
+  if (!group) return;
+  // This action applies to the whole group, not just its merge checkboxes.
+  // Keep the originals in Trash and refresh the duplicate graph only once.
+  const ids = new Set(group.contacts.map(c => c.id));
+  for (const c of state.contacts) {
+    if (!ids.has(c.id)) continue;
+    c.trashed = true;
+    state.selected.delete(c.id);
+  }
+  recompute();
+  toast(t('toast_group_trashed', ids.size));
 }
 
 function restoreContact(cid) {
@@ -3738,7 +3766,7 @@ const loadFiles = createFileImporter({
   finish: all => {
     if (!all.length) { toast(t('toast_no_contacts'), true); return; }
     state.contacts = state.contacts.concat(all);
-    recompute();
+    recompute(true);
     document.getElementById('app').classList.remove('hidden');
     document.getElementById('dropzone').classList.add('compact');
     document.querySelector('#dropzone .big').textContent = t('drop_big_added');
@@ -3810,6 +3838,7 @@ function initUI() {
     const gid = el.dataset.gid;
     if (action === 'edit') openEdit(cid, el);
     else if (action === 'trash') trashContact(cid);
+    else if (action === 'trash-group') trashGroup(gid);
     else if (action === 'restore') restoreContact(cid);
     else if (action === 'purge') purgeContact(cid);
     else if (action === 'merge-group') mergeGroupById(gid);

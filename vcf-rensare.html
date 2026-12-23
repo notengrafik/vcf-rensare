@@ -1113,10 +1113,32 @@ function createMergeDraft(list, interactive = true) {
   return draft;
 }
 
+// Understood transport declarations do not describe the contact. UTF-8
+// text is already decoded and the output is UTF-8. Keep unrecognized/legacy
+// charset or encoding declarations rather than assuming they are equivalent.
+function transportNormalizedParams(p) {
+  const params = Object.assign({}, p.params);
+  const known = (key, pattern) => params[key] && params[key].length &&
+    params[key].every(value => pattern.test(value.trim()));
+  if (known('CHARSET', /^(UTF-?8|US-ASCII|ASCII)$/i)) delete params.CHARSET;
+  if (!p.binary && known('ENCODING', /^(7BIT|8BIT)$/i)) delete params.ENCODING;
+  else if (p.binary && known('ENCODING', /^(B|BASE64)$/i)) params.ENCODING = ['b'];
+  return params;
+}
+
+function reviewParams(p) {
+  const params = transportNormalizedParams(p);
+  // A binary value still needs its encoding in the exported vCard, but
+  // callers already know it is binary (and photos have their own preview).
+  if (p.binary && params.ENCODING && params.ENCODING.every(v => /^b$/i.test(v))) delete params.ENCODING;
+  return params;
+}
+
 // Keep unknown properties, group associations and distinct values intact.
 function exactPropSig(p) {
   if (p.name === 'PHOTO') p = photoForExport(p);
-  return JSON.stringify([p.group, p.name, Object.keys(p.params).sort().map(k => [k, p.params[k]]), p.value, p.binary]);
+  const params = transportNormalizedParams(p);
+  return JSON.stringify([p.group, p.name, Object.keys(params).sort().map(k => [k, params[k]]), p.value, p.binary]);
 }
 
 // A property group is local to its original card. Compare its contents,
@@ -1592,7 +1614,8 @@ function labeledValueKey(p, context) {
 }
 
 function nonTypeParams(p) {
-  return Object.keys(p.params).filter(k => k !== 'TYPE').sort().map(k => [k, p.params[k]]);
+  const params = transportNormalizedParams(p);
+  return Object.keys(params).filter(k => k !== 'TYPE').sort().map(k => [k, params[k]]);
 }
 
 function uniqueTypes(values) {
@@ -2070,8 +2093,9 @@ function editorSnapshot(draft, omittedTypes, preferredPhotoKey, mode, preferredV
 function serializeProp(p) {
   if (p.name === 'PHOTO') p = photoForExport(p);
   let s = (p.group ? p.group + '.' : '') + p.name;
-  for (const k of Object.keys(p.params).sort()) {
-    const vals = p.params[k];
+  const params = transportNormalizedParams(p);
+  for (const k of Object.keys(params).sort()) {
+    const vals = params[k];
     s += ';' + k + '=' + vals.map(v => /[,;:"\\]/.test(v) ? '"' + v + '"' : v).join(',');
   }
   let raw;
@@ -2231,7 +2255,7 @@ const api = {
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
   normPhone, phoneKey, buildPhoneMatchContext, normName, normEmail, stripDiacritics, unescapeText, escapeText,
   getValues, getProps, pairScore, contactKey, t, I18N,
-  structuredComponentItems, structuredComponentCount, structuredComponentLabel, setStructuredComponent,
+  structuredComponentItems, structuredComponentCount, structuredComponentLabel, setStructuredComponent, reviewParams,
   setLang: function (l) { LANG = (l === 'en' || l === 'sv') ? l : 'sv'; },
   getLang: function () { return LANG; }
 };
@@ -2819,8 +2843,9 @@ function showDraftDialog(modal) {
 
 function mergePropertyLabel(p) {
   const name = p.name === 'FN' ? t('merge_fn') : p.name === 'N' ? t('merge_n') : p.name;
+  const params = reviewParams(p);
   return (p.group ? p.group + '.' : '') + name +
-    Object.keys(p.params).sort().map(k => ';' + k + '=' + p.params[k].join(',')).join('');
+    Object.keys(params).sort().map(k => ';' + k + '=' + params[k].join(',')).join('');
 }
 
 function photoValueHTML(p) {
@@ -2871,8 +2896,9 @@ function mergeSourceText(card) {
 }
 
 function mergeCellLabel(p) {
-  return [p.group, ...Object.keys(p.params).sort().filter(k => k !== 'TYPE' || !isLabeledProp(p))
-    .map(k => k + '=' + p.params[k].join(','))].filter(Boolean).join(' · ');
+  const params = reviewParams(p);
+  return [p.group, ...Object.keys(params).sort().filter(k => k !== 'TYPE' || !isLabeledProp(p))
+    .map(k => k + '=' + params[k].join(','))].filter(Boolean).join(' · ');
 }
 
 function mergeComponentRowHTML(row, index) {

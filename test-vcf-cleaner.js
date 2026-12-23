@@ -926,6 +926,67 @@ const multiUID = V.createMergeDraft([labeledCard(['UID:first','UID:second']),lab
 eq('multiple UID properties in one source also use exclusive selection',
   multiUID.flatMap(c => c.props.filter(p => p.name === 'UID').map(p => p.included)), [true,false,false]);
 
+console.log('== Technical transport parameters ==');
+const transportCards = [
+  compareCard(['FN;CHARSET=UTF-8;ENCODING=8BIT:Same Name',
+    'N;CHARSET=utf8:Name;Same;;;', 'EMAIL;TYPE=HOME;CHARSET=UTF-8:same@example.org',
+    'NOTE;CHARSET=US-ASCII;ENCODING=7BIT:Same note',
+    'KEY;ENCODING=BASE64;TYPE=X509:YWJj']),
+  compareCard(['FN:Same Name','N:Name;Same;;;','EMAIL;TYPE=HOME:same@example.org',
+    'NOTE:Same note','KEY;ENCODING=B;TYPE=X509:YWJj'])
+];
+const transportOriginals = JSON.stringify(transportCards);
+const transportDraft = V.createMergeDraft(transportCards);
+const transportRows = V.buildMergeRows(transportDraft);
+for (const name of ['FN','N','EMAIL','NOTE','KEY']) {
+  const row = transportRows.find(r => r.name === name);
+  eq(name + ' transport variants do not trigger disagreement', row.agreement, 'same');
+  ok(name + ' matching transport variants are selected together',
+    transportDraft.every((c,i) => c.props[row.indices[i]].included));
+  V.setMergeFieldIncluded(transportDraft, 1, row.indices[1], false);
+  // Name singletons with no different candidate may be regenerated from
+  // the other name later, but their sources must still toggle together.
+  ok(name + ' matching transport variants uncheck together',
+    transportDraft.every((c,i) => !c.props[row.indices[i]].included));
+  V.setMergeFieldIncluded(transportDraft, 0, row.indices[0], true);
+}
+const transportOutput = V.resolveInteractiveMerge(transportDraft);
+for (const name of ['FN','N','EMAIL','NOTE','KEY']) {
+  eq(name + ' is exported only once', V.getProps(transportOutput.contact,name).length, 1);
+}
+eq('understood transport parameters do not create extra email metadata variants',
+  transportOutput.entries.find(e => e.prop.name === 'EMAIL').metadataVariants.length, 1);
+const transportExport = V.parseVCF(V.serializeVCF([transportOutput.contact]))[0];
+eq('UTF-8 export omits redundant per-property charset and 7/8-bit declarations',
+  transportExport.props.filter(p => p.params.CHARSET || (p.params.ENCODING || []).some(v=>/^[78]BIT$/i.test(v))).length, 0);
+eq('base64 data retains normalized export encoding', V.getProps(transportExport,'KEY')[0].params, {ENCODING:['b'],TYPE:['X509']});
+eq('binary payload remains unchanged', V.getValues(transportExport,'KEY'), ['YWJj']);
+eq('recognized binary encoding is not displayed as contact metadata',
+  V.reviewParams(V.getProps(transportCards[0],'KEY')[0]), {TYPE:['X509']});
+eq('original parameter declarations remain in source cards', JSON.stringify(transportCards), transportOriginals);
+
+const semantic = V.createMergeDraft([
+  compareCard(['FN:Same','EMAIL;TYPE=HOME;CHARSET=UTF-8;VALUE=text;LANGUAGE=en;X-CN=Office:mail@example.org',
+    'NOTE;FMTTYPE=text/plain;LANGUAGE=en:Text']),
+  compareCard(['FN:Same','EMAIL;TYPE=HOME;VALUE=text;LANGUAGE=sv;X-CN=Office:mail@example.org',
+    'NOTE;FMTTYPE=text/html;LANGUAGE=sv:Text'])
+]);
+eq('language and note format remain meaningful metadata',
+  V.buildMergeRows(semantic).filter(r=>['EMAIL','NOTE'].includes(r.name)).map(r=>r.agreement), ['metadata','metadata']);
+eq('known default text transport removed while semantic parameters remain',
+  V.reviewParams(V.getProps(semantic[0],'EMAIL')[0]), {TYPE:['HOME'],VALUE:['text'],LANGUAGE:['en'],'X-CN':['Office']});
+const legacy = compareCard(['FN:Same','NOTE;CHARSET=ISO-8859-1;ENCODING=X-UNKNOWN;X-CN=Legacy:Note']);
+eq('unrecognized transfer encoding and legacy charset are not silently hidden or discarded',
+  V.reviewParams(V.getProps(legacy,'NOTE')[0]), {CHARSET:['ISO-8859-1'],ENCODING:['X-UNKNOWN'],'X-CN':['Legacy']});
+eq('legacy/unknown parameters survive export', V.getProps(V.parseVCF(V.serializeVCF([legacy]))[0],'NOTE')[0].params,
+  {CHARSET:['ISO-8859-1'],ENCODING:['X-UNKNOWN'],'X-CN':['Legacy']});
+const qpTransport = V.createMergeDraft([
+  compareCard(['FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:J=C3=B6rg']),
+  compareCard(['FN:Jörg'])
+]);
+eq('decoded quoted-printable is identical to literal UTF-8 name',
+  V.buildMergeRows(qpTransport).find(r=>r.name==='FN').agreement, 'same');
+
 console.log('== Structured merge component editing ==');
 const structuredCard = compareCard([
   'FN:Paul Max Maier',

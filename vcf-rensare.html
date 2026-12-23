@@ -117,7 +117,9 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-comparison tr[data-agreement="alternative"] .merge-agreement { color: var(--muted); }
 .merge-comparison td { background: var(--panel); }
 .merge-comparison tr:hover td { background: var(--panel); }
-.merge-comparison td[data-agreement="different"]:not([data-parameter-only]), .merge-comparison tr:hover td[data-agreement="different"]:not([data-parameter-only]) {
+/* Structured values have their own aligned component cells. The header
+   contains only selection controls and parameters, not the differing value. */
+.merge-comparison td[data-agreement="different"]:not([data-parameter-only]):where(:not([data-component-header])), .merge-comparison tr:hover td[data-agreement="different"]:not([data-parameter-only]):where(:not([data-component-header])) {
   background: var(--review-value-bg); box-shadow: inset 3px 0 var(--review-value);
 }
 .merge-comparison td[data-agreement="different"]:not([data-parameter-only]) .merge-value { border-color: var(--review-value); }
@@ -3110,7 +3112,8 @@ function mergeComparisonHTML() {
         columns.map(i => {
           const j = row.indices[i];
           return j === null ? '<td class="merge-missing">—</td>' :
-            '<td' + (conflict && hasPropertyContent(draft[i].props[j], draft[i].props) ? ' data-agreement="' + agreement + '"' : '') +
+            '<td' + (structured && !draft[i].props[j].binary ? ' data-component-header' : '') +
+            (conflict && hasPropertyContent(draft[i].props[j], draft[i].props) ? ' data-agreement="' + agreement + '"' : '') +
             '>' + mergeFieldHTML(draft[i].props[j], i, j, structured && !draft[i].props[j].binary) + '</td>';
         }).join('') + '</tr>' +
         Array.from({ length: count }, (_, index) => mergeComponentRowHTML(row, index)).join('') + '</tbody>';

@@ -6,10 +6,10 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright');
 
-const file = (name, fn, lines) => ({
+const file = (name, fn, lines, emailType = '') => ({
   name, mimeType: 'text/vcard',
   buffer: Buffer.from(['BEGIN:VCARD', 'VERSION:3.0', 'FN:' + fn,
-    'EMAIL:paul@example.org', ...lines, 'END:VCARD'].join('\r\n'))
+    'EMAIL' + (emailType ? ';TYPE=' + emailType : '') + ':paul@example.org', 'NOTE:Same note', ...lines, 'END:VCARD'].join('\r\n'))
 });
 
 async function run() {
@@ -36,14 +36,14 @@ async function run() {
     await page.locator('#file-input').setInputFiles([
       file('a.vcf', 'Paul Max Maier', [
         originalName,
-        String.raw`ADR;TYPE=HOME:;Suite\, 2;Old Street\nAnnex;Dresden;Sachsen;01067;DE`,
+        String.raw`ADR;TYPE=WORK;X-CN=Office:;Suite\, 2;Old Street\nAnnex;Dresden;Sachsen;01067;DE`,
         'ORG:Maier GmbH;Sales;Europe'
-      ]),
+      ], 'WORK'),
       file('b.vcf', 'Paul Max Maier', [
         originalName,
-        'ADR;TYPE=WORK;X-CN=Office:;;New Street;Dresden;Sachsen;01067;DE',
+        'ADR;TYPE=WORK,PREF;X-CN=Office:;;New Street;Dresden;Sachsen;01067;DE',
         'ORG:Müller GmbH;Sales'
-      ]),
+      ], 'PREF'),
       file('c.vcf', 'Paul Maier', ['N:Maier;Paul;;;'])
     ]);
     await page.locator('#tab-dupes').click();
@@ -71,6 +71,34 @@ async function run() {
     assert.equal(await component(org,0).locator('td[data-agreement="different"]').count(), 2);
     assert.equal(await component(org,1).locator('td[data-agreement]').count(), 0, 'Identical departments are not highlighted');
     assert.equal(await component(adr,3).locator('td[data-agreement]').count(), 0, 'Identical cities are not highlighted');
+
+    // A real street conflict must not color the unrelated TYPE controls.
+    // Individual differing components still get a strong value warning.
+    const adrHeader = adr.locator('tr[data-merge-name="ADR"]');
+    const email = group('EMAIL');
+    assert.equal(await adrHeader.getAttribute('data-agreement'), 'different');
+    assert.equal(await email.locator('tr[data-merge-name="EMAIL"]').getAttribute('data-agreement'), 'labels');
+    assert.equal(await email.locator('.merge-variant-choice:visible').count(), 0);
+    for (const scheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      const base = (await backgrounds(component(adr,3)))[0];
+      const headerColors = await backgrounds(adrHeader);
+      const streetColors = await backgrounds(component(adr,2));
+      assert.deepEqual(headerColors.slice(0,2), [base,base], 'Address headers have no street-conflict tint');
+      assert.notEqual(streetColors[0], base);
+      assert.equal(streetColors[0], streetColors[1], 'Both disagreeing streets are highlighted');
+      assert.equal(await adrHeader.locator('[data-param-review]').count(), 0, 'TYPE labels on distinct addresses are not competing metadata');
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+
+    // WORK and PREF are independently retainable labels of the same email.
+    assert.equal(await email.locator('.merge-include:visible').count(), 3);
+    const emailResult = modal.locator('.merge-label-result').filter({hasText:'EMAIL · paul@example.org'});
+    assert.deepEqual(await emailResult.locator('.merge-label-choice:checked').evaluateAll(inputs => inputs.map(i => i.value)), ['WORK','PREF']);
+    await keep(email).first().uncheck();
+    assert.ok(await keep(email).nth(1).isChecked(), 'Removing WORK must not toggle the PREF source');
+    await keep(email).first().check();
+    assert.ok(await keep(email).nth(1).isChecked(), 'Restoring WORK must not toggle the PREF source');
 
     // Native table rows align first input and subsequent components even
     // when an earlier component has list items or multiline text.
@@ -107,7 +135,9 @@ async function run() {
     await keep(adr).first().uncheck();
     assert.equal(await adr.locator('.merge-include:checked').count(), 1);
     assert.equal(await component(adr,2).locator('td').first().getAttribute('class'), 'omitted omitted-value');
-    assert.equal(await adr.locator('.merge-types').last().inputValue(), 'WORK');
+    const omittedHeader = await backgrounds(adrHeader);
+    assert.notEqual(omittedHeader[0], omittedHeader[1], 'A deliberately omitted whole address is still tinted');
+    assert.equal(await adr.locator('.merge-types').last().inputValue(), 'WORK, PREF');
 
     await org.getByRole('button', {name:'+ Unit', exact:true}).click();
     assert.deepEqual(await labels(org), ['Organization','Department','Unit 2','Unit 3']);
@@ -132,7 +162,8 @@ async function run() {
     const raw = name => result.filter(p => p.name === name).map(p => p.value);
     assert.deepEqual(raw('N'), [String.raw`Maier\; Jr.\, Test;Paul,Max;;Dr.;`]);
     assert.deepEqual(raw('ADR'), [String.raw`;;New Street\, 12\; Building\nRear;Dresden;Sachsen;01067;DE`]);
-    assert.deepEqual(result.find(p => p.name === 'ADR').params, {TYPE:['WORK'],'X-CN':['Office']});
+    assert.deepEqual(result.find(p => p.name === 'ADR').params, {TYPE:['WORK','PREF'],'X-CN':['Office']});
+    assert.deepEqual(result.find(p => p.name === 'EMAIL').params, {TYPE:['WORK','PREF']});
     assert.deepEqual(raw('ORG'), [String.raw`Maier GmbH;Sales;Europe;North\; West`]);
     assert.deepEqual(errors, []);
     assert.equal(prompts, 0);

@@ -71,7 +71,9 @@ async function run() {
       assert.equal(await fn.locator('td.omitted-value').count(), 2, 'Tint follows the selection immediately');
       assert.equal(await bg(fn.locator('td:not(.omitted)')), await bg(n.locator('td').first()));
       await fn.locator('.merge-include').first().check();
-      assert.notEqual(await bg(fn.locator('td').first()), await bg(org.locator('td').first()));
+      assert.equal(await bg(fn.locator('td').first()), await bg(org.locator('td').first()),
+        'Structured header stays neutral when only the components disagree');
+      assert.notEqual(await bg(fn.locator('td').first()), await bg(orgComponent.locator('td').first()));
       assert.equal(await border(fn.locator('.merge-value').first()), await border(email.locator('.merge-value').first()),
         'Alternative values have no strong warning outline');
       assert.notEqual(await border(orgComponent.locator('.merge-value').first()), await border(fn.locator('.merge-value').first()));

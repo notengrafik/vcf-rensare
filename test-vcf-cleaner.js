@@ -460,6 +460,24 @@ eq('country-aware result and labels survive vCard export and re-import',
   V.getProps(V.parseVCF(V.serializeVCF([groupedCountry]))[0], 'TEL')[0].params.TYPE, ['HOME', 'WORK']);
 
 console.log('== Mutually exclusive metadata variants ==');
+// A preference expressed as a TYPE label is compatible with WORK.
+for (const name of ['EMAIL', 'TEL', 'ADR']) {
+  const value = {EMAIL:'maier@example.com', TEL:'+49 123 45678', ADR:';;Office Street;Dresden;;01067;DE'}[name];
+  const cards = ['WORK','PREF'].map(type => labeledCard([name + ';TYPE=' + type + ':' + value]));
+  const draft = V.createMergeDraft(cards);
+  const props = draft.map(c => c.props.find(p => p.name === name));
+  const resolve = () => V.resolveInteractiveMerge(draft);
+  const output = () => resolve().entries.find(e => e.prop.name === name);
+  eq(name + ': WORK and PREF consolidate without alternative metadata', output().metadataVariants.length, 1);
+  eq(name + ': both TYPE labels retained', output().prop.params.TYPE, ['WORK','PREF']);
+  V.setMergeFieldIncluded(draft, 0, draft[0].props.indexOf(props[0]), false);
+  ok(name + ': removing WORK leaves PREF selected', props[1].included);
+  eq(name + ': PREF remains in output', output().prop.params.TYPE, ['PREF']);
+  V.setMergeFieldIncluded(draft, 0, draft[0].props.indexOf(props[0]), true);
+  ok(name + ': restoring WORK leaves PREF selected', props[1].included);
+  eq(name + ': reselected WORK and PREF both retained', output().prop.params.TYPE, ['WORK','PREF']);
+}
+
 const maierA = labeledCard(['EMAIL;TYPE=PREF;X-CN=Vorzimmer Maier:Maier@example.com'], 'a.vcf');
 const maierB = labeledCard(['EMAIL;TYPE=work:maier@example.com'], 'b.vcf');
 const maierDraft = V.createMergeDraft([maierB, maierA]);

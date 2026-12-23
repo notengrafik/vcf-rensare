@@ -42,9 +42,9 @@ main { max-width: 1150px; margin: 0 auto; padding: 18px 16px 60px; }
 #dropzone .big { font-size: 1.05rem; font-weight: 600; }
 #dropzone .hint { color: var(--muted); font-size: .85rem; margin-top: 4px; }
 .import-status { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 12px 0; padding: 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); font-weight: 600; }
-.import-spinner { flex: 0 0 24px; width: 24px; height: 24px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: import-spin .8s linear infinite; will-change: transform; }
+.import-spinner, .merge-spinner { flex: 0 0 24px; width: 24px; height: 24px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: import-spin .8s linear infinite; will-change: transform; }
 @keyframes import-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .import-spinner { animation: none; will-change: auto; } }
+@media (prefers-reduced-motion: reduce) { .import-spinner, .merge-spinner { animation: none; will-change: auto; } }
 
 .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 14px 0 6px; }
 .toolbar .stats { color: var(--muted); font-size: .85rem; margin-right: auto; }
@@ -99,6 +99,8 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
 
 .modal-box.merge-modal { max-width: 1300px; margin-top: 0; }
+.modal-box.merge-progress { display: flex; align-items: center; justify-content: center; gap: 12px; margin: auto; font-weight: 600; }
+.modal-box.merge-progress[hidden] { display: none; }
 .merge-modal h3 { margin: 0 0 8px; }
 .merge-filter { display: flex; justify-content: flex-end; margin-bottom: 8px; }
 .merge-filter button:not(:disabled) { color: var(--accent); border-color: var(--accent); font-weight: 600; }
@@ -409,6 +411,8 @@ const I18N = {
     merge_empty_html: 'Tom HTML-anteckning – utelämnas',
     merge_binary: 'Binärt fält ({0} tecken) – kan behållas eller utelämnas',
     merge_commit: 'Slå ihop kontakter',
+    merge_working: 'Slår ihop kontakter…',
+    merge_commit_error: 'Sammanslagningen misslyckades. Dina ändringar finns kvar i dialogen.',
     merge_originals: 'Alla ursprungliga kort flyttas oförändrade till papperskorgen. Ett nytt kort skapas.',
     merge_complete: 'Slog ihop {0} kort. Alla original finns i papperskorgen.',
     merge_stale: 'Kontakterna har ändrats. Öppna sammanslagningen på nytt.',
@@ -566,6 +570,8 @@ const I18N = {
     merge_empty_html: 'Empty HTML note – omitted',
     merge_binary: 'Binary field ({0} characters) – keep or omit',
     merge_commit: 'Merge contacts',
+    merge_working: 'Merging contacts…',
+    merge_commit_error: 'Could not complete the merge. Your edits are still in the dialog.',
     merge_originals: 'All original cards are moved to Trash unchanged. A new card is created.',
     merge_complete: 'Merged {0} cards. All originals are in Trash.',
     merge_stale: 'The contacts have changed. Reopen the merge editor.',
@@ -2502,6 +2508,7 @@ const state = {
   search: '',
   selected: new Set(),
   mergeDraft: null,
+  mergeCommitting: false,
   mergeColumns: [],
   mergeHideMatching: true,
   editorMode: null,
@@ -3324,29 +3331,72 @@ function openInteractiveMerge(gid, trigger) {
     '<details class="merge-output"><summary>' + esc(t('merge_output')) + '</summary>' +
     '<div id="merge-output-fields"></div></details><p class="merge-help">' + esc(t('merge_originals')) + '</p>' +
     '<div class="modal-actions"><button type="button" data-action="close-modal">' + esc(t('cancel')) + '</button>' +
-    '<button type="submit" class="primary" id="merge-submit">' + esc(t('merge_commit')) + '</button></div></form></div>';
+    '<button type="submit" class="primary" id="merge-submit">' + esc(t('merge_commit')) + '</button></div></form></div>' +
+    '<div class="modal-box merge-progress" id="merge-progress" role="status" tabindex="-1" hidden>' +
+    '<span class="merge-spinner" aria-hidden="true"></span><span id="merge-progress-text">' + esc(t('merge_working')) + '</span></div>';
   showDraftDialog(modal);
   updateMergePreview();
   bindDraftInputs(document.getElementById('merge-form'));
 }
 
-function commitInteractiveMerge() {
-  if (!state.mergeDraft) return;
-  const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedOptions, state.preferredPhotoKey, state.preferredVariants);
-  if (!resolved.valid) return;
-  const ids = new Set(state.mergeDraft.map(c => c.id));
-  const originals = activeContacts().filter(c => ids.has(c.id));
-  if (originals.length !== ids.size) {
-    closeModal();
-    toast(t('merge_stale'), true);
+function setMergeCommitProgress(working, scrollTop) {
+  const modal = document.getElementById('modal');
+  const editor = modal.querySelector('.merge-modal');
+  const progress = document.getElementById('merge-progress');
+  state.mergeCommitting = working;
+  editor.hidden = working;
+  progress.hidden = !working;
+  modal.setAttribute('aria-labelledby', working ? 'merge-progress-text' : 'merge-title');
+  if (working) {
+    progress.focus({ preventScroll: true });
+  } else {
+    modal.scrollTop = scrollTop;
+    document.getElementById('merge-submit').focus({ preventScroll: true });
+  }
+}
+
+async function commitInteractiveMerge() {
+  if (!state.mergeDraft || state.editorMode !== 'merge' || state.mergeCommitting) return;
+  const scrollTop = document.getElementById('modal').scrollTop;
+  setMergeCommitProgress(true);
+  let previous, originals;
+  try {
+    // Let the browser paint the progress card before resolving the merge
+    // and rebuilding duplicate groups (which can take seconds).
+    await waitForUiPaint();
+    const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedOptions, state.preferredPhotoKey, state.preferredVariants);
+    if (!resolved.valid) {
+      setMergeCommitProgress(false, scrollTop);
+      toast(t('merge_no_name'), true);
+      return;
+    }
+    const ids = new Set(state.mergeDraft.map(c => c.id));
+    originals = activeContacts().filter(c => ids.has(c.id));
+    if (originals.length !== ids.size) {
+      setMergeCommitProgress(false, scrollTop);
+      closeModal();
+      toast(t('merge_stale'), true);
+      return;
+    }
+    // Preserve all originals for recovery. Keep the previous state intact
+    // until the refreshed list succeeds so a failed refresh can be retried
+    // without losing the draft or duplicating the merged contact.
+    const merged = Object.assign({ id: 'c' + (++contactSeq) }, resolved.contact);
+    previous = { contacts: state.contacts, groups: state.groups, selected: state.selected };
+    state.contacts = state.contacts.map(c => ids.has(c.id) ? Object.assign({}, c, { trashed: true }) : c).concat(merged);
+    state.selected = new Set(Array.from(state.selected).filter(id => !ids.has(id)));
+    recompute();
+  } catch (error) {
+    if (previous) {
+      Object.assign(state, previous);
+      try { render(); } catch (refreshError) { console.error(refreshError); }
+    }
+    setMergeCommitProgress(false, scrollTop);
+    console.error(error);
+    toast(t('merge_commit_error'), true);
     return;
   }
-  // Unlike the quick merge, preserve even the primary card for recovery.
-  const merged = Object.assign({ id: 'c' + (++contactSeq) }, resolved.contact);
-  originals.forEach(c => { c.trashed = true; state.selected.delete(c.id); });
-  state.contacts.push(merged);
   closeModal(true);
-  recompute();
   toast(t('merge_complete', originals.length));
 }
 
@@ -3356,6 +3406,7 @@ function hasUnsavedDraft() {
 }
 
 function closeModal(saved = false) {
+  if (state.mergeCommitting && !saved) return;
   if (!saved && hasUnsavedDraft() && !window.confirm(t('discard_changes'))) return;
   const modal = document.getElementById('modal');
   modal.classList.remove('open');
@@ -3366,6 +3417,7 @@ function closeModal(saved = false) {
     document.querySelectorAll('header, main, footer').forEach(el => { el.inert = false; });
     const trigger = state.mergeTrigger;
     state.mergeDraft = null;
+    state.mergeCommitting = false;
     state.mergeColumns = [];
     state.editorMode = null;
     state.editorInitial = null;
@@ -3465,10 +3517,10 @@ function setImportStage(stage) {
   }
 }
 
-function waitForImportPaint() {
+function waitForUiPaint() {
   // Two animation frames allow a real paint between the stage update and
   // synchronous work. Hidden tabs may suspend animation frames, so use a
-  // timeout fallback rather than delaying imports until the tab is visible.
+  // timeout fallback rather than delaying the operation until the tab is visible.
   return new Promise(resolve => {
     let first, second;
     const timer = setTimeout(done, 150);
@@ -3484,7 +3536,7 @@ function waitForImportPaint() {
 
 const loadFiles = createFileImporter({
   setStage: setImportStage,
-  waitForPaint: waitForImportPaint,
+  waitForPaint: waitForUiPaint,
   onReadError: file => toast(t('toast_read_error', file.name), true),
   finish: all => {
     if (!all.length) { toast(t('toast_no_contacts'), true); return; }

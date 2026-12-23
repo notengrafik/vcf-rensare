@@ -10,7 +10,7 @@ const { chromium } = require('playwright');
 const file = (name, fn, lines) => ({
   name, mimeType: 'text/vcard',
   buffer: Buffer.from(['BEGIN:VCARD', 'VERSION:3.0', 'FN:' + fn,
-    'N:Maier;Paul;Max;;', 'EMAIL:paul@example.org', 'TEL;TYPE=HOME:555555555',
+    ...(name === 'c.vcf' ? [] : ['N:Maier;Paul;Max;;']), 'EMAIL:paul@example.org', 'TEL;TYPE=HOME:555555555',
     ...lines, 'END:VCARD'].join('\r\n'))
 });
 
@@ -58,7 +58,18 @@ async function run() {
       assert.equal(await bg(fn.locator('td:not(.omitted)').first()), await bg(n.locator('td').first()),
         'Retained alternatives have the ordinary panel background');
       assert.notEqual(await bg(fn.locator('td.omitted')), await bg(fn.locator('td:not(.omitted)').first()),
-        'Only omitted alternatives have the grey background');
+        'Only omitted alternatives have the muted reddish background');
+      const [red, green, blue] = (await bg(fn.locator('td.omitted'))).match(/\d+/g).map(Number);
+      assert.ok(red > green && red > blue, 'Omitted values are visibly red-tinted');
+      assert.equal(await fn.locator('td.omitted-value').count(), 1);
+      assert.equal(await n.locator('td.omitted').count(), 1, 'Missing N has an empty placeholder');
+      assert.equal(await n.locator('td.omitted-value').count(), 0, 'Empty placeholders do not signal data loss');
+      assert.notEqual(await bg(n.locator('td.omitted')), await bg(fn.locator('td.omitted')));
+      const rejected = fn.locator('td.omitted-value .merge-include');
+      await rejected.check();
+      assert.equal(await fn.locator('td.omitted-value').count(), 2, 'Tint follows the selection immediately');
+      assert.equal(await bg(fn.locator('td:not(.omitted)')), await bg(n.locator('td').first()));
+      await fn.locator('.merge-include').first().check();
       assert.notEqual(await bg(fn.locator('td').first()), await bg(org.locator('td').first()));
       assert.equal(await border(fn.locator('.merge-value').first()), await border(email.locator('.merge-value').first()),
         'Alternative values have no strong warning outline');

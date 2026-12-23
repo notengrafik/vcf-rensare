@@ -13,6 +13,7 @@
   --review-value: #b24133; --review-value-bg: #fff0eb;
   --review-meta: #95620d; --review-meta-bg: #fff6e3;
   --review-label: #466b83; --review-label-bg: #edf5fa;
+  --review-omitted-bg: #eadbdb;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -23,6 +24,7 @@
     --review-value: #ff9b88; --review-value-bg: #3e2c29;
     --review-meta: #f5c276; --review-meta-bg: #372f21;
     --review-label: #86afc8; --review-label-bg: #253541;
+    --review-omitted-bg: #48373a;
   }
 }
 * { box-sizing: border-box; }
@@ -165,6 +167,7 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-field.omitted .merge-value, .merge-field.omitted .merge-types { background: var(--bg); }
 .merge-field.omitted .contact-photo { filter: grayscale(1); opacity: .48; }
 .merge-comparison td.omitted, .merge-comparison tr:hover td.omitted { background: var(--chip); }
+.merge-comparison td.omitted.omitted-value, .merge-comparison tr:hover td.omitted.omitted-value { background: var(--review-omitted-bg); }
 .merge-comparison td.omitted .merge-field-label { color: var(--muted); }
 .merge-auto-names:not(:empty) { padding: 6px 0; color: var(--muted); font-size: .83rem; }
 .merge-help, .merge-source { color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
@@ -2464,7 +2467,11 @@ function refreshDraftRows(statuses, entries = []) {
     row.dataset.status = status;
     const omitted = !mergeStatusRetained(status);
     row.classList.toggle('omitted', omitted);
-    if (row.parentElement.tagName === 'TD') row.parentElement.classList.toggle('omitted', omitted);
+    if (row.parentElement.tagName === 'TD') {
+      row.parentElement.classList.toggle('omitted', omitted);
+      // Do not suggest information loss for an empty placeholder or note.
+      row.parentElement.classList.toggle('omitted-value', omitted && !['merge_empty', 'merge_empty_html'].includes(status));
+    }
     row.querySelector('.merge-status').textContent = t(status);
     const label = mergePropertyLabel(p);
     row.querySelector('.merge-field-label').textContent = state.editorMode === 'merge' ? mergeCellLabel(p) : label;

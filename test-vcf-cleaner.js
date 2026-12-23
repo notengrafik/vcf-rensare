@@ -125,6 +125,50 @@ ok('olika personer: låg score', s.score < 3, 'score=' + s.score);
 s = V.pairScore(V.contactKey(a), V.contactKey(c));
 ok('olika personer utan överlapp: noll', s.score === 0, 'score=' + s.score);
 
+console.log('== Configurable duplicate scoring ==');
+const scoreOf = (left, right, config) => V.pairScore(V.contactKey(left), V.contactKey(right), config);
+const defaultConfig = V.resolveDuplicateConfig();
+eq('default configuration used without external file', V.duplicateConfig, defaultConfig);
+eq('malformed scalar configuration falls back', V.resolveDuplicateConfig(0), defaultConfig);
+eq('malformed scalar section falls back', V.resolveDuplicateConfig({scores:0}), defaultConfig);
+const exactName = mk('Paul Maximilian Maier', [], []);
+const exactName2 = mk('Paul Maximilian Maier', [], []);
+eq('exact name alone reaches duplicate threshold', scoreOf(exactName, exactName2).score, 3);
+eq('name-only group is low confidence', V.findDuplicateGroups([exactName, exactName2])[0].confidence, 'low');
+const orgA = mk('Paul Maximilian Maier', [], [], 'Muster Maschinenbau GmbH');
+const orgB = mk('Paul Maximilian Meier', [], [], 'Muster Maschinenbau GmbH');
+const orgC = mk('Paul Maximilian Meier', [], [], 'Muster Maschinenbau GMB');
+eq('similar name plus exact organization reaches medium confidence', scoreOf(orgA, orgB).score, 3.5);
+eq('similar name plus similar organization reaches threshold', scoreOf(orgA, orgC).score, 3);
+ok('similar organization reason is explicit', scoreOf(orgA, orgC).reasons.includes(V.t('reason_org_similar')));
+eq('same name and exact organization do not stack similar tiers', scoreOf(orgA, mk('Paul Maximilian Maier', [], [], 'Muster Maschinenbau GmbH')).score, 4.5);
+eq('surname and initial is a separate weaker tier', scoreOf(mk('Paul Maier', [], []), mk('Peter Maier', [], [])).score, 1.5);
+eq('normalized organization alone is not enough', scoreOf(mk('Claire Muller', [], [], 'Muster Maschinenbau GmbH'), orgA).score, 1.5);
+eq('short nameless phone is not a matching name', scoreOf(mk('', ['112'], []), mk('', ['112'], [])).score, 0);
+eq('email fallback is not double counted as a name', scoreOf(mk('', [], ['a@example.org']), mk('', [], ['a@example.org'])).score, 3);
+const configOverride = V.resolveDuplicateConfig({
+  scores: { nameExact: 1, emailExact: 0, organizationExact: -1, phoneExact: '9', nameSimilar: Infinity },
+  thresholds: { duplicate: 2, medium: 4, high: 6 },
+  similarity: { name: 0.99, organization: 2 }
+});
+eq('partial and invalid scores fall back individually; zero disables score',
+  configOverride.scores, {...defaultConfig.scores, nameExact:1, emailExact:0});
+eq('similarity validated independently', configOverride.similarity, {name:0.99, organization:0.87});
+eq('valid custom thresholds are used', configOverride.thresholds, {duplicate:2, medium:4, high:6});
+eq('invalid threshold ordering falls back', V.resolveDuplicateConfig({thresholds:{duplicate:9}}).thresholds, defaultConfig.thresholds);
+eq('nonpositive threshold falls back', V.resolveDuplicateConfig({thresholds:{duplicate:0}}).thresholds, defaultConfig.thresholds);
+eq('custom threshold and score prevent name-only suggestion', V.findDuplicateGroups([exactName, exactName2], configOverride).length, 0);
+eq('custom similarity changes name score', scoreOf(orgA, orgB, configOverride).score, 1.5);
+const strongA = mk('Paul Maier', [], ['paul@example.org']);
+const strongB = mk('Paul Maier', [], ['paul@example.org']);
+const weakC = mk('Paul Maier', [], ['different@example.org']);
+ok('strong group with shared email and same name is eligible', V.canAutoMergeGroup(V.findDuplicateGroups([strongA, strongB])[0]));
+const bridged = V.findDuplicateGroups([strongA, strongB, weakC])[0];
+eq('strongest pair still determines high confidence', bridged.confidence, 'high');
+ok('weak name-only bridge prevents automatic merging', !V.canAutoMergeGroup(bridged));
+const nameOnlyHigh = V.resolveDuplicateConfig({scores:{nameExact:10}});
+ok('even high-scoring name alone is not automatic', !V.canAutoMergeGroup(V.findDuplicateGroups([strongA, weakC], nameOnlyHigh)[0]));
+
 console.log('== Dubblettgrupper ==');
 const contacts = [a, a2, b, c];
 const groups = V.findDuplicateGroups(contacts);
@@ -402,6 +446,8 @@ for (const [description, national, international] of matchCases) {
   ok(description + ': standalone duplicate score', V.pairScore(V.contactKey(sources[0]), V.contactKey(sources[1])).reasons.includes(V.t('reason_phone')));
   eq(description + ': duplicate group', V.findDuplicateGroups(sources).length, 1);
 }
+// Isolate the phone signal: exact names alone now suggest duplicates.
+const phoneOnlyConfig = V.resolveDuplicateConfig({scores:{nameExact:0}});
 const noMatchCases = [
   ['Italy, do not drop significant zero', '612345678', '+39 06 12345678'],
   ['Italy, do not add a zero', '0612345678', '+39 612345678'],
@@ -422,20 +468,20 @@ for (const [description, first, second] of noMatchCases) {
   const sources = phoneCards([first, second]);
   eq(description + ': keep both original values', V.getValues(V.mergeContacts(sources), 'TEL'), [first, second]);
   ok(description + ': no exact duplicate phone score', !V.pairScore(V.contactKey(sources[0]), V.contactKey(sources[1])).reasons.includes(V.t('reason_phone')));
-  eq(description + ': no suggestion on name and number alone', V.findDuplicateGroups(sources).length, 0);
+  eq(description + ': no suggestion based on phone match alone', V.findDuplicateGroups(sources, phoneOnlyConfig).length, 0);
 }
 const ambiguous = phoneCards(['0123456789', '+49123456789', '+44123456789']);
 eq('ambiguous national number stays distinct from both international numbers',
   V.getValues(V.mergeContacts(ambiguous), 'TEL'), ['0123456789', '+49123456789', '+44123456789']);
 eq('global search refuses ambiguous phone edges even though each pair separately matches',
-  V.findDuplicateGroups(ambiguous).length, 0);
+  V.findDuplicateGroups(ambiguous, phoneOnlyConfig).length, 0);
 ok('pair alone has a valid country-aware match', V.pairScore(V.contactKey(ambiguous[0]), V.contactKey(ambiguous[1])).reasons.includes(V.t('reason_phone')));
 const ambiguityDraft = V.createMergeDraft(ambiguous);
 ambiguityDraft[2].props.find(p => p.name === 'TEL').included = false;
 eq('unchecking the conflicting international field resolves ambiguity',
   V.getValues(V.resolveInteractiveMerge(ambiguityDraft).contact, 'TEL'), ['+49123456789']);
 eq('trashed international contact does not create ambiguity for suggestions',
-  V.findDuplicateGroups([ambiguous[0], ambiguous[1], Object.assign({}, ambiguous[2], {trashed:true})]).length, 1);
+  V.findDuplicateGroups([ambiguous[0], ambiguous[1], Object.assign({}, ambiguous[2], {trashed:true})], phoneOnlyConfig).length, 1);
 const sameAnchor = phoneCards(['012345678', '+49 12345678', '0049 12345678']);
 eq('multiple spellings of a single international anchor are not ambiguous',
   V.getValues(V.mergeContacts(sameAnchor), 'TEL'), ['+49 12345678']);
@@ -1430,12 +1476,12 @@ ok('same names with different capitalization and empty N components do not block
   !V.hasNameConflict([labeledCard(['N:Contact;Same']), labeledCard(['N:CONTACT;SAME;;;'])]));
 ok('different structured names with same FN left for review',
   V.hasNameConflict([labeledCard(['N:Contact;Same;;;']), labeledCard(['N:Contact;Different;;;'])]));
-ok('safe high confidence group eligible', V.canAutoMergeGroup({confidence:'high', contacts:[labelA, labelB]}));
-ok('high confidence but conflicting names excluded', !V.canAutoMergeGroup({confidence:'high', contacts:[interactiveA, interactiveB]}));
+ok('safe high confidence group eligible', V.canAutoMergeGroup(V.findDuplicateGroups([labelA, labelB])[0]));
+ok('high confidence but conflicting names excluded', !V.canAutoMergeGroup({confidence:'high', autoMergeSafe:true, contacts:[interactiveA, interactiveB]}));
 ok('low confidence group never auto merged', !V.canAutoMergeGroup({confidence:'low', contacts:[labelA, labelB]}));
 const technical = labeledCard(['REV:20200101T000000Z', 'PRODID:app-one', 'UID:123']);
 const technical2 = labeledCard(['REV:20220101T000000Z', 'PRODID:app-two', 'UID:456']);
-ok('technical metadata differences do not trigger name review', V.canAutoMergeGroup({confidence:'high', contacts:[technical, technical2]}));
+ok('technical metadata differences do not trigger name review', !V.hasNameConflict([technical, technical2]));
 eq('multiple photos notice counts only active contacts', V.multiplePhotoContacts([imageA, imageB, Object.assign({}, imageB, {trashed:true})]), 1);
 ok('CSV limitation notice when labels or photos exist', V.csvOmitsLabelsOrPhotos([labelA]) && V.csvOmitsLabelsOrPhotos([imageA]));
 ok('no CSV limitations notice for technical metadata alone', !V.csvOmitsLabelsOrPhotos([technical]));

@@ -294,6 +294,7 @@ footer { text-align: center; color: var(--muted); font-size: .78rem; padding: 18
 <div id="modal" role="dialog" aria-modal="true"></div>
 <div id="toast" role="status"></div>
 <footer data-i18n="footer">All bearbetning sker lokalt i webbläsaren. Spara alltid en säkerhetskopia av din ursprungliga .vcf innan du städar.</footer>
+<script src="vcf-config.js"></script>
 <script>
 (function () {
 'use strict';
@@ -403,7 +404,7 @@ const I18N = {
     photo_first: 'Första fotot i exporten',
     photo_order_help: 'Alla markerade foton behålls. Vissa adressböcker använder bara det första fotot.',
     photo_number: 'Foto {0}',
-    merge_review_count: '{0} grupper med hög säkerhet har olika namn och lämnas för granskning.',
+    merge_review_count: '{0} grupper med hög säkerhet behöver granskas individuellt.',
     merge_review_names: 'Olika namn – granska gärna interaktivt.',
     toast_vcf_photos: 'VCF nedladdad – {0} kontakter. {1} har flera foton; vissa adressböcker använder bara det första.',
     toast_csv_limited: 'CSV nedladdad – {0} kontakter. Etiketter och foton ingår inte; använd VCF för att behålla dem.',
@@ -456,7 +457,8 @@ const I18N = {
     reason_name_exact: 'exakt samma namn',
     reason_name_similar: 'liknande namn',
     reason_name_last: 'samma efternamn + förnamnsinitial',
-    reason_org: 'samma organisation'
+    reason_org: 'samma organisation',
+    reason_org_similar: 'liknande organisation'
   },
   en: {
     doc_title: 'VCF Cleaner – tidy up and merge contacts (local)',
@@ -562,7 +564,7 @@ const I18N = {
     photo_first: 'First photo in export',
     photo_order_help: 'All retained photos are exported. Some address books use only the first photo.',
     photo_number: 'Photo {0}',
-    merge_review_count: '{0} high-confidence groups have different names and are left for review.',
+    merge_review_count: '{0} high-confidence groups require individual review.',
     merge_review_names: 'Different names – consider interactive review.',
     toast_vcf_photos: 'VCF downloaded – {0} contacts. {1} have multiple photos; some address books use only the first.',
     toast_csv_limited: 'CSV downloaded – {0} contacts. Labels and photos are not included; use VCF to retain them.',
@@ -615,7 +617,8 @@ const I18N = {
     reason_name_exact: 'exact same name',
     reason_name_similar: 'similar name',
     reason_name_last: 'same last name + first initial',
-    reason_org: 'same organization'
+    reason_org: 'same organization',
+    reason_org_similar: 'similar organization'
   }
 };
 
@@ -913,7 +916,7 @@ function contactFN(c) {
   return p ? p.value.trim() : '';
 }
 
-function contactName(c) {
+function explicitContactName(c) {
   const fn = contactFN(c);
   if (fn) return fn;
   const n = getProps(c, 'N').find(hasPropertyValue);
@@ -921,6 +924,12 @@ function contactName(c) {
     const name = generatedNameValue('FN', n);
     if (name) return name;
   }
+  return '';
+}
+
+function contactName(c) {
+  const name = explicitContactName(c);
+  if (name) return name;
   const em = contactEmails(c);
   if (em.length) return em[0];
   const ph = contactPhones(c);
@@ -1073,7 +1082,7 @@ function nameSimilarity(a, b) {
 function contactKey(c, context) {
   const phoneValues = contactPhones(c);
   return {
-    name: normName(contactName(c)),
+    name: normName(explicitContactName(c)),
     emails: new Set(contactEmails(c)),
     phones: phoneKeys(phoneValues, context),
     phoneValues,
@@ -1082,9 +1091,44 @@ function contactKey(c, context) {
   };
 }
 
-function pairScore(a, b) {
+// The optional adjacent classic script assigns a JSON-compatible object.
+// No fetch, server or storage is needed, even for file:// usage.
+const DEFAULT_DUPLICATE_CONFIG = Object.freeze({
+  scores: Object.freeze({
+    emailExact: 3, phoneExact: 3, nameExact: 3, nameSimilar: 2,
+    nameSurnameInitial: 1.5, organizationExact: 1.5, organizationSimilar: 1
+  }),
+  thresholds: Object.freeze({ duplicate: 3, medium: 3.5, high: 5 }),
+  similarity: Object.freeze({ name: 0.87, organization: 0.87 })
+});
+
+function resolveDuplicateConfig(overrides) {
+  function section(name, valid) {
+    const input = overrides && overrides[name];
+    const defaults = DEFAULT_DUPLICATE_CONFIG[name];
+    return Object.freeze(Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => {
+      const value = input && typeof input === 'object' && Object.prototype.hasOwnProperty.call(input, key) ? input[key] : undefined;
+      return [key, Number.isFinite(value) && valid(value) ? value : fallback];
+    })));
+  }
+  const scores = section('scores', n => n >= 0);
+  let thresholds = section('thresholds', n => n > 0);
+  if (thresholds.duplicate > thresholds.medium || thresholds.medium > thresholds.high) {
+    thresholds = DEFAULT_DUPLICATE_CONFIG.thresholds;
+  }
+  const similarity = section('similarity', n => n >= 0 && n <= 1);
+  return Object.freeze({ scores, thresholds, similarity });
+}
+
+const duplicateConfig = resolveDuplicateConfig(globalThis.VCF_CONFIG);
+
+function scoreContactPair(a, b, config = duplicateConfig) {
   let score = 0;
-  const reasons = [];
+  const reasonKeys = [];
+  const { scores, similarity } = config;
+  const add = (weight, reason) => {
+    if (weight > 0) { score += weight; reasonKeys.push(reason); }
+  };
   const emailHit = [...a.emails].some(e => b.emails.has(e));
   // The full duplicate search passes one shared context, so a phone that
   // could belong to two countries anywhere in the active set cannot create
@@ -1094,27 +1138,60 @@ function pairScore(a, b) {
   const aPhones = a.phoneContext === context || !a.phoneValues ? a.phones : phoneKeys(a.phoneValues, context);
   const bPhones = b.phoneContext === context || !b.phoneValues ? b.phones : phoneKeys(b.phoneValues, context);
   const phoneHit = [...aPhones].some(p => bPhones.has(p));
-  if (emailHit) { score += 3; reasons.push(t('reason_email')); }
-  if (phoneHit) { score += 3; reasons.push(t('reason_phone')); }
-  if (a.name && a.name === b.name) { score += 2; reasons.push(t('reason_name_exact')); }
+  if (emailHit) add(scores.emailExact, 'reason_email');
+  if (phoneHit) add(scores.phoneExact, 'reason_phone');
+  if (a.name && a.name === b.name) add(scores.nameExact, 'reason_name_exact');
   else if (a.name && b.name) {
-    if (nameSimilarity(a.name, b.name) >= 0.87) { score += 1.6; reasons.push(t('reason_name_similar')); }
+    if (nameSimilarity(a.name, b.name) >= similarity.name) add(scores.nameSimilar, 'reason_name_similar');
     else {
       const ta = a.name.split(' ').filter(Boolean);
       const tb = b.name.split(' ').filter(Boolean);
       if (ta.length && tb.length && ta[ta.length - 1] === tb[tb.length - 1] && ta[0].charAt(0) === tb[0].charAt(0)) {
-        score += 1.6;
-        reasons.push(t('reason_name_last'));
+        add(scores.nameSurnameInitial, 'reason_name_last');
       }
     }
   }
-  if (a.org && a.org === b.org && a.org.length > 2) { score += 0.5; reasons.push(t('reason_org')); }
-  return { score, reasons };
+  if (a.org && b.org && a.org.length > 2 && b.org.length > 2) {
+    if (a.org === b.org) add(scores.organizationExact, 'reason_org');
+    else if (nameSimilarity(a.org, b.org) >= similarity.organization) add(scores.organizationSimilar, 'reason_org_similar');
+  }
+  return { score, reasonKeys, directContactMatch: (emailHit && scores.emailExact > 0) || (phoneHit && scores.phoneExact > 0) };
+}
+
+function pairScore(a, b, config = duplicateConfig) {
+  const result = scoreContactPair(a, b, config);
+  return { score: result.score, reasons: result.reasonKeys.map(key => t(key)) };
 }
 
 let groupSeq = 0;
 
-function findDuplicateGroups(contacts) {
+// The strongest pair determines the displayed confidence, but unattended
+// merging additionally requires every member to be linked by a strong
+// email/phone match. A weak name-only bridge must not merge unrelated cards.
+function summarizeDuplicateGroup(contacts, getPair, config) {
+  let best = 0;
+  const reasonSet = new Set();
+  const strong = contacts.map((_, i) => i);
+  const find = i => { while (strong[i] !== i) { strong[i] = strong[strong[i]]; i = strong[i]; } return i; };
+  for (let a = 0; a < contacts.length; a++) {
+    for (let b = a + 1; b < contacts.length; b++) {
+      const r = getPair(a, b);
+      if (r.score > best) best = r.score;
+      r.reasonKeys.forEach(key => reasonSet.add(key));
+      if (r.score >= config.thresholds.high && r.directContactMatch) strong[find(b)] = find(a);
+    }
+  }
+  const { medium, high } = config.thresholds;
+  const reasonKeys = [...reasonSet];
+  return {
+    id: 'g' + (++groupSeq), contacts,
+    confidence: best >= high ? 'high' : best >= medium ? 'medium' : 'low',
+    reasonKeys, reasons: reasonKeys.map(key => t(key)),
+    autoMergeSafe: contacts.every((_, i) => find(i) === find(0))
+  };
+}
+
+function findDuplicateGroups(contacts, config = duplicateConfig) {
   const items = contacts.filter(c => !c.trashed);
   const context = buildPhoneMatchContext(items.flatMap(contactPhones));
   const keys = items.map(c => contactKey(c, context));
@@ -1122,7 +1199,7 @@ function findDuplicateGroups(contacts) {
   const find = i => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
   for (let i = 0; i < items.length; i++) {
     for (let j = i + 1; j < items.length; j++) {
-      if (pairScore(keys[i], keys[j]).score >= 3) {
+      if (scoreContactPair(keys[i], keys[j], config).score >= config.thresholds.duplicate) {
         const a = find(i), b = find(j);
         if (a !== b) parent[b] = a;
       }
@@ -1137,22 +1214,8 @@ function findDuplicateGroups(contacts) {
   const groups = [];
   for (const idxs of buckets.values()) {
     if (idxs.length < 2) continue;
-    let best = 0;
-    const reasonSet = new Set();
-    for (let a = 0; a < idxs.length; a++) {
-      for (let b = a + 1; b < idxs.length; b++) {
-        const r = pairScore(keys[idxs[a]], keys[idxs[b]]);
-        if (r.score > best) best = r.score;
-        r.reasons.forEach(x => reasonSet.add(x));
-      }
-    }
-    const confidence = best >= 5 ? 'high' : (best >= 3.5 ? 'medium' : 'low');
-    groups.push({
-      id: 'g' + (++groupSeq),
-      contacts: idxs.map(i => items[i]),
-      confidence,
-      reasons: [...reasonSet]
-    });
+    groups.push(summarizeDuplicateGroup(idxs.map(i => items[i]),
+      (a, b) => scoreContactPair(keys[idxs[a]], keys[idxs[b]], config), config));
   }
   groups.sort((a, b) => (b.contacts.length - a.contacts.length) || (b.confidence === 'high' ? 1 : -1));
   return groups;
@@ -2407,8 +2470,7 @@ function serializeCSV(contacts) {
   return rows.map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
 
-// Name conflicts are the one meaningful field-selection risk that remains in
-// unattended merges. Do not flag UID/REV/PRODID or mere name capitalization.
+// Name conflicts are a meaningful field-selection risk in unattended merges. Do not flag UID/REV/PRODID or mere name capitalization.
 function hasNameConflict(list) {
   const clean = value => normalizeSpaces(value).toLowerCase();
   const formatted = new Set();
@@ -2429,7 +2491,7 @@ function hasNameConflict(list) {
 }
 
 function canAutoMergeGroup(g) {
-  return g.confidence === 'high' && !hasNameConflict(g.contacts);
+  return g.confidence === 'high' && g.autoMergeSafe === true && !hasNameConflict(g.contacts);
 }
 
 function multiplePhotoContacts(contacts) {
@@ -2491,7 +2553,7 @@ const api = {
   multiplePhotoContacts, csvOmitsLabelsOrPhotos,
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
   normPhone, phoneKey, buildPhoneMatchContext, normName, normEmail, stripDiacritics, unescapeText, escapeText,
-  getValues, getProps, pairScore, contactKey, t, I18N,
+  getValues, getProps, pairScore, contactKey, resolveDuplicateConfig, duplicateConfig, t, I18N,
   structuredComponentItems, structuredComponentCount, structuredComponentLabel, setStructuredComponent, reviewParams, normalizeSpaces,
   setLang: function (l) { LANG = (l === 'en' || l === 'sv') ? l : 'sv'; },
   getLang: function () { return LANG; }
@@ -2673,7 +2735,7 @@ function renderDupes() {
     html += '<div class="group-card" data-gid="' + esc(g.id) + '">' +
       '<div class="group-head"><span class="title">' + esc(t('group_count', g.contacts.length)) + '</span>' +
       '<span class="badge ' + confClass + '">' + esc(t('confidence_badge', confLabel)) + '</span>' +
-      g.reasons.map(r => '<span class="chip">' + esc(r) + '</span>').join('') +
+      g.reasonKeys.map(key => t(key)).map(r => '<span class="chip">' + esc(r) + '</span>').join('') +
       '<span class="chip">' + esc(t('chip_hint')) + '</span>' +
       '</div><div class="dupe-grid">';
     g.contacts.forEach((c, i) => {

@@ -489,31 +489,92 @@ const initialMaier = resolveMaier();
 const maierEntry = entryByName(initialMaier, 'EMAIL');
 eq('case-insensitive email and different parameters create one field with preferred spelling', V.getValues(initialMaier.contact, 'EMAIL'), ['maier@example.com']);
 eq('richer metadata preferred even when the plain card is primary', maierEntry.prop.params, {TYPE:['work','PREF'],'X-CN':['Vorzimmer Maier']});
-eq('two variants and both contributors recorded', [maierEntry.metadataVariants.length, maierEntry.contributors.length], [2,2]);
-const plainCoord = maierEntry.metadataVariants[1].contributors[0];
-const richCoord = maierEntry.metadataVariants[0].contributors[0];
+eq('one compatible variant and both contributors recorded', [maierEntry.metadataVariants.length, maierEntry.contributors.length], [1,2]);
+eq('additional X-CN does not require a metadata choice', maierEntry.supplementalParams, [{name:'X-CN',values:['Vorzimmer Maier']}]);
+eq('only supplemental parameters differ', V.buildMergeRows(maierDraft).find(r=>r.name==='EMAIL').agreement, 'supplemental');
+const plainCoord = maierEntry.contributors.find(c => c.cardIndex === 0);
+const richCoord = maierEntry.contributors.find(c => c.cardIndex === 1);
+ok('no mutually exclusive metadata control for the plain copy', !V.findMergeVariant(initialMaier.entries, plainCoord.cardIndex, plainCoord.propIndex));
+ok('no mutually exclusive metadata control for the rich copy', !V.findMergeVariant(initialMaier.entries, richCoord.cardIndex, richCoord.propIndex));
 const snapMaier = () => V.editorSnapshot(maierDraft, currentOmit, null, 'merge', currentVariants);
 const initMaierSnapshot = snapMaier();
-ok('choose plain metadata variant', V.chooseMergeVariant(initialMaier.entries, currentVariants, plainCoord.cardIndex, plainCoord.propIndex, true));
-const plainResult = resolveMaier();
-eq('alternate email spelling and otherwise empty params chosen, preserving standard labels',
-  V.getProps(plainResult.contact, 'EMAIL').map(p => [p.value,p.params]), [['maier@example.com',{TYPE:['work','PREF']}]]);
-eq('source whose metadata was not selected still contributes labels', plainResult.statuses[richCoord.cardIndex][richCoord.propIndex], 'merge_other_metadata');
-ok('manual metadata choice makes editor dirty', snapMaier() !== initMaierSnapshot);
-const labelKeyMaier = entryByName(plainResult,'EMAIL').labelKey;
+const labelKeyMaier = maierEntry.labelKey;
+currentOmit.set(labelKeyMaier + '/params', new Set(['X-CN']));
+eq('optional parameter independently omitted while both TYPE labels retained',
+  V.getProps(resolveMaier().contact, 'EMAIL').map(p => [p.value,p.params]), [['maier@example.com',{TYPE:['work','PREF']}]]);
+ok('manual parameter omission makes editor dirty', snapMaier() !== initMaierSnapshot);
 currentOmit.set(labelKeyMaier, new Set(['PREF']));
-eq('labels independently selectable after metadata change', V.getProps(resolveMaier().contact,'EMAIL')[0].params.TYPE, ['work']);
-V.chooseMergeVariant(resolveMaier().entries, currentVariants, richCoord.cardIndex, richCoord.propIndex, true);
-eq('label choice persists when metadata choice is switched back', V.getProps(resolveMaier().contact,'EMAIL')[0].params.TYPE, ['work']);
+eq('TYPE choices remain independent of parameter omissions', V.getProps(resolveMaier().contact,'EMAIL')[0].params.TYPE, ['work']);
+currentOmit.delete(labelKeyMaier + '/params');
+eq('restoring parameter does not disturb TYPE choice', V.getProps(resolveMaier().contact,'EMAIL')[0].params, {TYPE:['work'],'X-CN':['Vorzimmer Maier']});
 currentOmit.clear();
-eq('returning to default variant makes editor clean', snapMaier(), initMaierSnapshot);
-V.chooseMergeVariant(resolveMaier().entries, currentVariants, richCoord.cardIndex, richCoord.propIndex, false);
-eq('unchecking selected metadata chooses another variant', V.getProps(resolveMaier().contact,'EMAIL')[0].params['X-CN'], undefined);
+eq('restoring optional parameter and TYPE makes editor clean', snapMaier(), initMaierSnapshot);
+V.setMergeFieldIncluded(maierDraft, richCoord.cardIndex, richCoord.propIndex, false);
+eq('deselected source supplies neither its optional parameter nor its TYPE', V.getProps(resolveMaier().contact,'EMAIL')[0].params, {TYPE:['work']});
+V.setMergeFieldIncluded(maierDraft, richCoord.cardIndex, richCoord.propIndex, true);
+eq('restoring source restores both labels and supplemental metadata', V.getProps(resolveMaier().contact,'EMAIL')[0].params, maierEntry.prop.params);
 V.omitMergeValue(maierDraft, entryByName(resolveMaier(),'EMAIL').contributors);
 eq('omit an equivalent value entirely despite distinct metadata', V.getValues(resolveMaier().contact,'EMAIL'), []);
 eq('quick merge uses same default and merges case variants', V.getValues(V.mergeContacts([maierB, maierA]), 'EMAIL'), ['maier@example.com']);
 const restoredMaier = V.parseVCF(V.serializeVCF([initialMaier.contact]))[0];
 eq('selected extension and union of standard labels survive VCF roundtrip', V.getProps(restoredMaier,'EMAIL')[0].params, maierEntry.prop.params);
+
+// The reported Exchange-style example, with anonymized contact details.
+const exampleMail = 'l.muster@example.org';
+const exampleName = 'Prof. Dr. Liese Muster - Example University (' + exampleMail + ')';
+const exampleCards = [
+  labeledCard(['EMAIL;X-CN=' + exampleName + ';TYPE=PREF:' + exampleMail]),
+  labeledCard(['EMAIL;TYPE=work:' + exampleMail])
+];
+for (const cards of [exampleCards, exampleCards.slice().reverse()]) {
+  const example = V.resolveInteractiveMerge(V.createMergeDraft(cards));
+  const result = entryByName(example,'EMAIL');
+  eq('reported example has one output address', V.getValues(example.contact,'EMAIL'), [exampleMail]);
+  eq('reported example retains full X-CN', result.prop.params['X-CN'], [exampleName]);
+  eq('reported example combines WORK and PREF', result.prop.params.TYPE.map(v=>v.toUpperCase()).sort(), ['PREF','WORK']);
+  eq('reported example requires no metadata alternatives', result.metadataVariants.length, 1);
+  eq('reported example preserves both labels and X-CN on export',
+    V.getProps(V.parseVCF(V.serializeVCF([example.contact]))[0], 'EMAIL')[0].params, result.prop.params);
+}
+
+const supplementalCases = [
+  ['TEL', '+49 123 45678', 'PREF=1', 'PREF', '1'],
+  ['TEL', '+49 123 45678', 'X-CN=Office', 'X-CN', 'Office'],
+  ['ADR', ';;Street;City;;;DE', 'LABEL="Office, City"', 'LABEL', 'Office, City']
+];
+for (const [name, value, parameter, key, expected] of supplementalCases) {
+  const draft = V.createMergeDraft([
+    labeledCard([name + ';TYPE=WORK:' + value]),
+    labeledCard([name + ';TYPE=PREF;' + parameter + ':' + value])
+  ]);
+  const result = entryByName(V.resolveInteractiveMerge(draft),name);
+  eq(name + ': supplemental parameter is retained', result.prop.params[key], [expected]);
+  eq(name + ': supplemental parameter does not force an either/or choice', result.metadataVariants.length, 1);
+  eq(name + ': supplemental parameter and TYPE use soft review', V.buildMergeRows(draft).find(r=>r.name===name).agreement, 'supplemental');
+  eq(name + ': both TYPE labels are retained', result.prop.params.TYPE, ['WORK','PREF']);
+}
+
+const additive = V.createMergeDraft([
+  labeledCard(['EMAIL;X-CN=Office  Name:mail@example.org']),
+  labeledCard(['EMAIL;PREF=1:mail@example.org']),
+  labeledCard(['EMAIL;X-CN=Office Name:mail@example.org'])
+]);
+const addResult = entryByName(V.resolveInteractiveMerge(additive),'EMAIL');
+eq('complementary supplemental parameters combine, preferring shorter equivalent text',
+  addResult.prop.params, {'X-CN':['Office Name'],PREF:['1']});
+eq('complementary supplemental parameters create just one metadata variant', addResult.metadataVariants.length, 1);
+eq('same TYPE with only additional parameters stays softly reviewable',
+  V.buildMergeRows(additive).find(r=>r.name==='EMAIL').agreement, 'supplemental');
+
+for (const parameter of ['VALUE=text','LANGUAGE=en','X-UNKNOWN=opaque']) {
+  const draft = V.createMergeDraft([
+    labeledCard(['EMAIL;TYPE=WORK:mail@example.org']),
+    labeledCard(['EMAIL;TYPE=PREF;'+parameter+';X-CN=Office:mail@example.org'])
+  ]);
+  eq(parameter + ': non-supplemental metadata still needs a choice',
+    entryByName(V.resolveInteractiveMerge(draft),'EMAIL').metadataVariants.length, 2);
+  eq(parameter + ': non-supplemental difference stays amber', V.buildMergeRows(draft).find(r=>r.name==='EMAIL').agreement, 'metadata');
+}
 
 const maierC = labeledCard(['EMAIL;TYPE=HOME;X-CN=Vorzimmer Maier:maier@example.com'], 'c.vcf');
 const maierD = labeledCard(['EMAIL;TYPE=CELL;X-CN=Old Office:maier@example.com'], 'd.vcf');
@@ -525,7 +586,12 @@ eq('majority metadata variants count across cards despite differing TYPE and cas
 eq('identical metadata variants have linked members', linkedInitial.metadataVariants[0].contributors.length, 2);
 const linkedCoords = linkedInitial.metadataVariants[0].contributors;
 const otherCoord = linkedInitial.metadataVariants[1].contributors[0];
+const linkedSnapshot = () => V.editorSnapshot(linkedDraft, null, null, 'merge', linkedPrefs);
+const linkedInitialSnapshot = linkedSnapshot();
 V.chooseMergeVariant(linkedResolve().entries, linkedPrefs, otherCoord.cardIndex, otherCoord.propIndex, true);
+ok('switching genuinely conflicting metadata changes the editor snapshot', linkedSnapshot() !== linkedInitialSnapshot);
+eq('switching conflicting X-CN still retains all TYPE labels',
+  entryByName(linkedResolve(),'EMAIL').prop.params.TYPE, ['CELL','PREF','HOME']);
 for (const coord of linkedCoords) {
   const match = V.findMergeVariant(linkedResolve().entries, coord.cardIndex, coord.propIndex);
   ok('all members of unselected metadata variant are unchecked', match.variant.key !== match.entry.selectedVariantKey);
@@ -535,11 +601,12 @@ for (const coord of linkedCoords) {
   const match = V.findMergeVariant(linkedResolve().entries, coord.cardIndex, coord.propIndex);
   ok('reselecting one member selects all equivalent metadata', match.variant.key === match.entry.selectedVariantKey);
 }
+eq('returning to default conflicting metadata makes editor clean', linkedSnapshot(), linkedInitialSnapshot);
 const repeatedCard = labeledCard(['EMAIL;X-CN=Repeated:maier@example.com','EMAIL;X-CN=Repeated:maier@example.com','EMAIL;X-CN=Repeated:maier@example.com']);
 eq('repeated properties in one source do not outvote multiple cards',
   V.getProps(V.mergeContacts([repeatedCard, maierA, maierC]), 'EMAIL')[0].params['X-CN'], ['Vorzimmer Maier']);
-eq('majority plain variant outranks richer minority',
-  V.getProps(V.mergeContacts([maierA, maierB, labeledCard(['EMAIL;TYPE=HOME:maier@example.com'])]), 'EMAIL')[0].params['X-CN'], undefined);
+eq('missing supplemental metadata in the majority does not discard the only supplied value',
+  V.getProps(V.mergeContacts([maierA, maierB, labeledCard(['EMAIL;TYPE=HOME:maier@example.com'])]), 'EMAIL')[0].params['X-CN'], ['Vorzimmer Maier']);
 eq('same count and richness prefer primary metadata',
   V.getProps(V.mergeContacts([maierD, maierA]), 'EMAIL')[0].params['X-CN'], ['Old Office']);
 
@@ -657,6 +724,20 @@ eq('mergeable owner TYPE differences do not repeat a warning on an unchanged cus
   V.buildMergeRows(sameLabelGroup).find(r => r.name === 'X-ABLABEL').agreement, 'same');
 eq('owner still displays the subtle TYPE-only classification',
   V.buildMergeRows(sameLabelGroup).find(r => r.name === 'TEL').agreement, 'labels');
+
+const supplementalLabelGroup = V.createMergeDraft([
+  labeledCard(['item1.TEL;TYPE=HOME;X-CN=Office:+4912345678','item1.X-ABLABEL:Desk']),
+  labeledCard(['item2.TEL;TYPE=WORK:+49 123 45678','item2.X-ABLABEL:Desk'])
+]);
+const supplementalGroupResult = V.resolveInteractiveMerge(supplementalLabelGroup);
+eq('compatible supplemental metadata does not repeat warnings on unchanged associated labels',
+  V.buildMergeRows(supplementalLabelGroup).find(r => r.name === 'X-ABLABEL').agreement, 'same');
+eq('grouped owner still indicates compatible parameters',
+  V.buildMergeRows(supplementalLabelGroup).find(r => r.name === 'TEL').agreement, 'supplemental');
+eq('grouped owner retains optional X-CN and both TYPE labels',
+  V.getProps(supplementalGroupResult.contact,'TEL')[0].params, {TYPE:['HOME','WORK'],'X-CN':['Office']});
+eq('unchanged grouped label survives consolidation',
+  getLabel(supplementalGroupResult.contact, V.getProps(supplementalGroupResult.contact,'TEL')[0].group), 'Desk');
 const photoAgreement = V.createMergeDraft([
   labeledCard(['PHOTO;VALUE=URI;TYPE=JPEG:https://example.invalid/photo']),
   labeledCard(['PHOTO;VALUE=URI;TYPE=PNG:https://example.invalid/photo'])

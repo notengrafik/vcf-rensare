@@ -27,7 +27,7 @@ async function run() {
         'EMAIL;TYPE=WORK;X-CN=Office:Office@example.com', 'EMAIL;TYPE=HOME:labels@example.com',
         'NOTE:Same note', 'TITLE:Manager', 'ORG:Example', 'ROLE:Lead', 'URL:https://example.com']),
       file('b.vcf', ['TEL;TYPE=cell,home:0123 45678', 'EMAIL:user@example.COM',
-        'EMAIL;TYPE=HOME:office@example.com', 'NOTE:Same note', 'TITLE:Director']),
+        'EMAIL;TYPE=HOME;X-CN=Old Office:office@example.com', 'NOTE:Same note', 'TITLE:Director']),
       file('c.vcf', ['TEL;TYPE=HOME,CELL:+49 123 45678', 'EMAIL:user@example.com',
         'EMAIL;TYPE=WORK;X-CN=Office:office@example.com', 'EMAIL;TYPE=WORK:LABELS@example.com',
         'NOTE:Same note', 'TITLE:Manager', 'ORG:Example', 'ROLE:Support'])

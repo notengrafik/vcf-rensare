@@ -29,11 +29,14 @@ async function run() {
       };
     });
     await page.goto(pathToFileURL(path.join(__dirname, 'vcf-rensare.html')).href + '?lang=en');
+    const exampleMail = 'l.muster@example.org';
+    const exampleName = 'Prof. Dr. Liese Muster - Example University (' + exampleMail + ')';
     await page.locator('#file-input').setInputFiles([
       file('a.vcf', [
         'FN;CHARSET=UTF-8;ENCODING=8BIT:Paul Maier',
         'N;CHARSET=UTF-8:Maier;Paul;;;',
         'EMAIL;TYPE=HOME;CHARSET=utf8:paul@example.org',
+        'EMAIL;X-CN=' + exampleName + ';TYPE=PREF:' + exampleMail,
         'TEL;TYPE=HOME:+49 123 45678',
         'ADR;LABEL="Office address A":;;;;;;',
         'KEY;ENCODING=BASE64;TYPE=X509:YWJj',
@@ -43,6 +46,7 @@ async function run() {
         'FN:Paul Maier',
         'N:Maier;Paul;;;',
         'EMAIL;TYPE=HOME:paul@example.org',
+        'EMAIL;TYPE=work:' + exampleMail,
         'TEL;TYPE=WORK:+49 123 45678',
         'ADR;LABEL="Office address B":;;;;;;',
         'KEY;ENCODING=B;TYPE=X509:YWJj',
@@ -51,7 +55,7 @@ async function run() {
       file('c.vcf', [
         'FN:Paul Maier',
         'N;LANGUAGE=en:Maier;Paul;;;',
-        'EMAIL;TYPE=HOME;X-CN=Reception:paul@example.org',
+        'EMAIL;TYPE=HOME;X-UNKNOWN=Reception:paul@example.org',
         'TEL;TYPE=HOME:+49 123 45678'
       ])
     ]);
@@ -59,7 +63,9 @@ async function run() {
     await page.getByRole('button', { name: 'Merge selected interactively' }).click();
     const modal = page.locator('#modal');
     const row = name => modal.locator('tr[data-merge-name="' + name + '"]');
-    const n = row('N'), email = row('EMAIL'), tel = row('TEL'), note = row('NOTE'), key = row('KEY');
+    const n = row('N'), tel = row('TEL'), note = row('NOTE'), key = row('KEY');
+    const email = row('EMAIL').filter({ has: page.locator('textarea').filter({ hasText: 'paul@example.org' }) });
+    const compatible = row('EMAIL').filter({ has: page.locator('textarea').filter({ hasText: exampleMail }) });
     const nFamily = n.locator('..').locator('tr[data-merge-component="0"]');
     const toggle = modal.locator('#merge-toggle-matching');
     const bg = cell => cell.evaluate(el => getComputedStyle(el).backgroundColor);
@@ -79,15 +85,39 @@ async function run() {
     assert.equal(await email.locator('.merge-variant-choice:checked').count(), 2);
     for (const r of [n,email,tel]) assert.ok(await r.isVisible());
     assert.match(await label(n).last().innerText(), /LANGUAGE=en/);
-    assert.match(await label(email).last().innerText(), /X-CN=Reception/);
+    assert.match(await label(email).last().innerText(), /X-UNKNOWN=Reception/);
     assert.equal(await label(email).first().innerText(), '—');
     assert.equal(await label(email).first().getAttribute('aria-label'), 'No additional parameters');
+
+    assert.equal(await compatible.getAttribute('data-agreement'), 'supplemental');
+    assert.equal(await compatible.locator('.merge-agreement').innerText(), 'Compatible parameters');
+    assert.equal(await compatible.locator('.merge-variant-choice:visible').count(), 0, 'No false mutually exclusive metadata choices');
+    assert.equal(await compatible.locator('.merge-include:checked').count(), 2);
+    const combined = modal.locator('.merge-label-result').filter({ hasText: 'EMAIL · ' + exampleMail });
+    const pref = combined.locator('.merge-label-choice[value="PREF"]');
+    const work = combined.locator('.merge-label-choice[value="WORK"]');
+    const cn = combined.locator('.merge-parameter-choice[value="X-CN"]');
+    assert.ok(await pref.isChecked() && await work.isChecked() && await cn.isChecked());
+    assert.match(await combined.innerText(), /X-CN=Prof. Dr. Liese Muster/);
+    await pref.uncheck();
+    assert.ok(await work.isChecked() && await cn.isChecked(), 'Removing PREF leaves WORK and X-CN selected');
+    await pref.check();
+    await cn.uncheck();
+    assert.ok(await pref.isChecked() && await work.isChecked(), 'Removing X-CN leaves both TYPE labels selected');
+    assert.equal(await compatible.locator('.merge-field-label[data-param-review="omitted"]').count(), 1);
+    await cn.check();
+    assert.equal(await compatible.locator('.merge-field-label[data-param-review="omitted"]').count(), 0);
+    // Source checkboxes are not linked to alternative metadata choices.
+    await compatible.locator('.merge-include').first().uncheck();
+    assert.ok(await compatible.locator('.merge-include').last().isChecked());
+    await compatible.locator('.merge-include').first().check();
+    assert.ok(await compatible.locator('.merge-include').last().isChecked());
 
     for (const scheme of ['light','dark']) {
       await page.emulateMedia({ colorScheme: scheme });
       const base = await bg(note.locator('td').first());
       const baseInput = await bg(value(note).first());
-      for (const r of [email,tel]) {
+      for (const r of [email,tel,compatible]) {
         for (const cell of await r.locator('td').all()) assert.equal(await bg(cell), base);
         assert.equal(await bg(value(r).first()), baseInput, 'Equal contact values are not shaded');
       }
@@ -98,6 +128,11 @@ async function run() {
       assert.notEqual(await bg(label(email).last()), base, 'Non-TYPE metadata is highlighted');
       assert.notEqual(await bg(tel.locator('.merge-types').first()), baseInput, 'TYPE-only differences highlight the TYPE box');
       assert.equal(await email.locator('.merge-types[data-param-review]').count(), 0, 'Identical TYPE labels stay neutral');
+      assert.equal(await compatible.locator('.merge-field-label[data-param-review="labels"]').count(), 1,
+        'Only the source providing a supplemental parameter gets soft parameter highlighting');
+      assert.equal(await compatible.locator('.merge-field-label[data-param-review="metadata"]').count(), 0);
+      assert.equal(await compatible.locator('.merge-types[data-param-review="labels"]').count(), 2);
+
       // Blank structured addresses with real data in LABEL still need
       // attention, but the blank sub-fields should never glow red.
       const adrRows = row('ADR');
@@ -128,6 +163,13 @@ async function run() {
     assert.doesNotMatch(exported, /CHARSET=|ENCODING=[78]BIT/i);
     assert.match(exported, /\r\nKEY;ENCODING=b;TYPE=X509:YWJj\r\n/);
     assert.match(exported, /\r\nEMAIL;TYPE=HOME:paul@example.org\r\n/);
+    const mergedMail = await page.evaluate(async (address) => {
+      const props = VCFCleaner.parseVCF(await window.__generatedVcf)[0].props;
+      return props.filter(p => p.name === 'EMAIL' && p.value === address);
+    }, exampleMail);
+    assert.equal(mergedMail.length, 1);
+    assert.deepEqual(mergedMail[0].params['X-CN'], [exampleName]);
+    assert.deepEqual(mergedMail[0].params.TYPE.map(v => v.toUpperCase()).sort(), ['PREF','WORK']);
     assert.deepEqual(errors, []);
     assert.equal(prompts, 0);
     console.log('PASS transport-only parameters hidden; parameter conflicts localized in light and dark modes');

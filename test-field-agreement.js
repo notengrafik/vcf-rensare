@@ -75,9 +75,14 @@ async function run() {
       await page.emulateMedia({ colorScheme: scheme });
       const colors = await Promise.all([
         bg(mail.locator('td').first()), bg(title.locator('td').first()),
-        bg(office.locator('td').first()), bg(labels.locator('td').first())
+        bg(office.locator('.merge-field-label[data-param-review="metadata"]').first()),
+        bg(labels.locator('.merge-types[data-param-review="labels"]').first())
       ]);
       assert.equal(new Set(colors).size, 4, 'Neutral, value, metadata and TYPE-only fills are visibly distinct');
+      assert.equal(await bg(office.locator('td').first()), colors[0], 'Metadata conflict leaves the value cell neutral');
+      assert.equal(await bg(labels.locator('td').first()), colors[0], 'TYPE conflict leaves the value cell neutral');
+      assert.equal(await bg(office.locator('.merge-value').first()), await bg(mail.locator('.merge-value').first()));
+      assert.equal(await bg(labels.locator('.merge-value').first()), await bg(mail.locator('.merge-value').first()));
       assert.equal(await bg(labels.locator('td.merge-missing')), colors[0], 'Missing cells stay neutral');
       assert.notEqual(await border(title.locator('.merge-value').first()), await border(mail.locator('.merge-value').first()));
       assert.equal(await border(office.locator('.merge-value').first()), await border(mail.locator('.merge-value').first()),

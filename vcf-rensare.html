@@ -117,17 +117,25 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-comparison tr[data-agreement="alternative"] .merge-agreement { color: var(--muted); }
 .merge-comparison td { background: var(--panel); }
 .merge-comparison tr:hover td { background: var(--panel); }
-.merge-comparison td[data-agreement="different"], .merge-comparison tr:hover td[data-agreement="different"] {
+.merge-comparison td[data-agreement="different"]:not([data-parameter-only]), .merge-comparison tr:hover td[data-agreement="different"]:not([data-parameter-only]) {
   background: var(--review-value-bg); box-shadow: inset 3px 0 var(--review-value);
 }
-.merge-comparison td[data-agreement="different"] .merge-value { border-color: var(--review-value); }
-.merge-comparison td[data-agreement="metadata"], .merge-comparison tr:hover td[data-agreement="metadata"] {
+.merge-comparison td[data-agreement="different"]:not([data-parameter-only]) .merge-value { border-color: var(--review-value); }
+.merge-comparison .merge-field [data-param-review="metadata"] {
   background: var(--review-meta-bg); box-shadow: inset 2px 0 var(--review-meta);
 }
-.merge-comparison td[data-agreement="labels"], .merge-comparison tr:hover td[data-agreement="labels"] {
-  background: var(--review-label-bg);
+.merge-comparison .merge-field [data-param-review="different"] {
+  background: var(--review-value-bg); box-shadow: inset 2px 0 var(--review-value);
 }
-.merge-comparison td[data-agreement="labels"] .merge-types { border-color: var(--review-label); }
+.merge-comparison .merge-field [data-param-review="labels"] {
+  background: var(--review-label-bg); border-color: var(--review-label);
+}
+.merge-comparison .merge-field-label[data-param-review], .merge-comparison .merge-associated-label[data-param-review] {
+  border-radius: 3px; padding: 1px 5px;
+}
+.merge-comparison .merge-field-label[data-param-review="metadata"], .merge-comparison .merge-field-label[data-param-review="different"] {
+  color: var(--ink);
+}
 .merge-comparison thead th { position: sticky; top: 0; z-index: 2; background: var(--group); font-weight: 600; }
 .merge-comparison th:first-child { position: sticky; left: 0; background: var(--bg); z-index: 1; width: 140px; }
 .merge-comparison thead th:first-child { z-index: 3; background: var(--group); }
@@ -187,6 +195,14 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-comparison td.omitted, .merge-comparison tr:hover td.omitted { background: var(--chip); }
 .merge-comparison td.omitted.omitted-value, .merge-comparison tr:hover td.omitted.omitted-value { background: var(--review-omitted-bg); }
 .merge-comparison td.omitted .merge-field-label { color: var(--muted); }
+/* If only the parameter bundle is omitted, the equivalent value is not
+   being lost. The checkbox/status and parameter tint explain the choice. */
+.merge-comparison td.omitted[data-parameter-only], .merge-comparison tr:hover td.omitted[data-parameter-only] {
+  background: var(--panel); box-shadow: none;
+}
+.merge-comparison td.omitted[data-parameter-only] .merge-value { color: var(--ink); background: var(--panel); }
+.merge-comparison .merge-field [data-param-review="omitted"] { background: var(--review-omitted-bg); }
+
 .merge-auto-names:not(:empty) { padding: 6px 0; color: var(--muted); font-size: .83rem; }
 .merge-help, .merge-source { color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
 .merge-preview { background: var(--group); border: 1px solid var(--line); padding: 12px; border-radius: 10px; margin-bottom: 12px; overflow-wrap: anywhere; }
@@ -329,6 +345,7 @@ const I18N = {
     merge_agreement_labels: 'Olika TYPE-etiketter',
     merge_agreement_different: 'Olika värden',
     merge_agreement_alternative: 'Alternativ',
+    merge_no_parameters: 'Inga ytterligare parametrar',
     merge_hide_matching: 'Dölj fält utan avvikelser ({0})',
     merge_show_matching: 'Visa alla fält ({0} dolda)',
     merge_output_spelling: 'Exportformat',
@@ -484,6 +501,7 @@ const I18N = {
     merge_agreement_labels: 'Different TYPE labels',
     merge_agreement_different: 'Different values',
     merge_agreement_alternative: 'Alternatives',
+    merge_no_parameters: 'No additional parameters',
     merge_hide_matching: 'Hide non-conflicting fields ({0})',
     merge_show_matching: 'Show all fields ({0} hidden)',
     merge_output_spelling: 'Exported spelling',
@@ -2629,6 +2647,19 @@ function refreshDraftRows(statuses, entries = []) {
       label.textContent = agreement === 'same' ? '' : t('merge_agreement_' + agreement);
       if (agreement === 'same') row.cells[0].removeAttribute('aria-describedby');
       else row.cells[0].setAttribute('aria-describedby', label.id);
+      const sources = indices.flatMap((j, i) => {
+        const card = state.mergeDraft[i], prop = j === null ? null : card.props[j];
+        return prop && hasPropertyContent(prop, card.props) ? [{ card, prop, i, j }] : [];
+      });
+      const equivalentRetained = ['metadata', 'labels'].includes(agreement) &&
+        sources.some(({ i, j }) => mergeStatusRetained(statuses[i][j]));
+      const metadataOnlyValue = agreement === 'different' && sources.length > 1 &&
+        sources.every(({ prop }) => !hasPropertyValue(prop));
+      const parameterReview = agreement === 'metadata' ? 'metadata' : metadataOnlyValue ? 'different' : '';
+      const differingTypes = ['metadata', 'labels'].includes(agreement) &&
+        sources.every(({ prop }) => isLabeledProp(prop)) &&
+        new Set(sources.map(({ prop }) => JSON.stringify(uniqueTypes((prop.params.TYPE || [])
+          .map(v => v.toUpperCase())).sort()))).size > 1;
       const componentRows = Array.from(row.closest('tbody').querySelectorAll('tr[data-merge-component]'));
       const differingComponents = new Set(componentRows.filter(tr => {
         if (agreement !== 'different') return false;
@@ -2646,8 +2677,36 @@ function refreshDraftRows(statuses, entries = []) {
         const present = prop && hasPropertyContent(prop, card.props);
         if (agreement !== 'same' && present) cell.dataset.agreement = agreement;
         else cell.removeAttribute('data-agreement');
+        const parameterOnly = !!(present && (metadataOnlyValue || equivalentRetained));
+        const omittedParameters = parameterOnly && !mergeStatusRetained(statuses[i][j]);
+        cell.toggleAttribute('data-parameter-only', parameterOnly);
+        const field = cell.querySelector('.merge-field');
+        if (field) {
+          const paramLabel = field.querySelector('.merge-field-label');
+          const associated = field.querySelector('.merge-associated-label');
+          const variant = field.querySelector('.merge-variant-control');
+          const types = field.querySelector('.merge-types');
+          const mark = (el, review) => {
+            if (!el) return;
+            if (present && review) el.dataset.paramReview = omittedParameters ? 'omitted' : review;
+            else el.removeAttribute('data-param-review');
+          };
+          mark(paramLabel, parameterReview);
+          mark(associated, associated && associated.textContent ? parameterReview : '');
+          mark(variant, parameterReview);
+          mark(types, differingTypes ? 'labels' : '');
+          if (paramLabel) {
+            // A missing parameter bundle is an alternative too. Mark just
+            // this small label, not the otherwise-identical contact value.
+            if (present && parameterReview && !paramLabel.textContent) {
+              paramLabel.textContent = '—';
+              paramLabel.setAttribute('aria-label', t('merge_no_parameters'));
+            } else paramLabel.removeAttribute('aria-label');
+          }
+        }
         for (const tr of componentRows) {
           const target = tr.cells[col + 1];
+          target.toggleAttribute('data-parameter-only', parameterOnly);
           if (present && differingComponents.has(tr)) target.dataset.agreement = 'different';
           else target.removeAttribute('data-agreement');
         }

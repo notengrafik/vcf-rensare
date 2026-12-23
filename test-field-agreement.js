@@ -24,11 +24,13 @@ async function run() {
     await page.goto(pathToFileURL(path.join(__dirname, 'vcf-rensare.html')).href + '?lang=en');
     await page.locator('#file-input').setInputFiles([
       file('a.vcf', ['TEL;TYPE=HOME,CELL:+4912345678', 'EMAIL:User@EXAMPLE.COM',
-        'EMAIL;TYPE=WORK;X-CN=Office:Office@example.com', 'NOTE:Same note', 'TITLE:Manager', 'ORG:Example']),
+        'EMAIL;TYPE=WORK;X-CN=Office:Office@example.com', 'EMAIL;TYPE=HOME:labels@example.com',
+        'NOTE:Same note', 'TITLE:Manager', 'ORG:Example', 'ROLE:Lead', 'URL:https://example.com']),
       file('b.vcf', ['TEL;TYPE=cell,home:0123 45678', 'EMAIL:user@example.COM',
         'EMAIL;TYPE=HOME:office@example.com', 'NOTE:Same note', 'TITLE:Director']),
       file('c.vcf', ['TEL;TYPE=HOME,CELL:+49 123 45678', 'EMAIL:user@example.com',
-        'EMAIL;TYPE=WORK;X-CN=Office:office@example.com', 'NOTE:Same note', 'TITLE:Manager', 'ORG:Example'])
+        'EMAIL;TYPE=WORK;X-CN=Office:office@example.com', 'EMAIL;TYPE=WORK:LABELS@example.com',
+        'NOTE:Same note', 'TITLE:Manager', 'ORG:Example', 'ROLE:Support'])
     ]);
     await page.locator('#tab-dupes').click();
     await page.getByRole('button', { name: 'Merge selected interactively' }).click();
@@ -37,20 +39,51 @@ async function run() {
     const row = name => rows.filter({ has: page.getByRole('rowheader', { name, exact: true }) });
     const mail = row('EMAIL').filter({ has: page.locator('textarea').filter({ hasText: 'User@EXAMPLE.COM' }) });
     const office = row('EMAIL').filter({ has: page.locator('textarea').filter({ hasText: 'Office@example.com' }) });
+    const labels = row('EMAIL').filter({ has: page.locator('textarea').filter({ hasText: 'labels@example.com' }) });
     const phone = row('TEL');
     const title = row('TITLE');
     const org = rows.filter({ has: page.getByRole('rowheader', { name: /^ORG/ }) });
     async function agreement(r, value, label) {
       assert.equal(await r.getAttribute('data-agreement'), value);
       assert.equal(await r.locator('.merge-agreement').innerText(), label);
+      if (value === 'same') {
+        assert.ok(!await r.locator('.merge-agreement').isVisible(), 'Neutral rows have no message');
+        assert.equal(await r.locator('td[data-agreement]').count(), 0, 'Neutral rows have no highlighting');
+      }
     }
-    await agreement(mail, 'same', 'Same in all cards');
-    await agreement(phone, 'same', 'Same in all cards');
-    await agreement(row('NOTE'), 'same', 'Same in all cards');
-    await agreement(office, 'metadata', 'Labels/parameters differ');
-    await agreement(title, 'different', 'Values differ or are missing');
-    await agreement(org, 'different', 'Values differ or are missing');
+    await agreement(mail, 'same', '');
+    await agreement(phone, 'same', '');
+    await agreement(row('NOTE'), 'same', '');
+    await agreement(office, 'metadata', 'Different metadata');
+    await agreement(labels, 'labels', 'Different TYPE labels');
+    await agreement(title, 'different', 'Different values');
+    await agreement(org, 'same', '');
+    await agreement(row('URL'), 'same', '');
+    await agreement(row('ROLE'), 'different', 'Different values');
     assert.equal(await org.locator('td.merge-missing').count(), 1);
+    assert.equal(await row('URL').locator('td.merge-missing').count(), 2);
+    assert.equal(await row('ROLE').locator('td[data-agreement="different"]').count(), 2);
+    assert.equal(await row('ROLE').locator('td.merge-missing[data-agreement]').count(), 0);
+    assert.equal(await labels.locator('td[data-agreement="labels"]').count(), 2);
+    assert.equal(await labels.locator('td.merge-missing[data-agreement]').count(), 0);
+    assert.equal(await office.locator('td[data-agreement="metadata"]').count(), 3);
+    assert.equal(await title.locator('td[data-agreement="different"]').count(), 3);
+    const bg = cell => cell.evaluate(el => getComputedStyle(el).backgroundColor);
+    const border = input => input.evaluate(el => getComputedStyle(el).borderTopColor);
+    for (const scheme of ['light','dark']) {
+      await page.emulateMedia({ colorScheme: scheme });
+      const colors = await Promise.all([
+        bg(mail.locator('td').first()), bg(title.locator('td').first()),
+        bg(office.locator('td').first()), bg(labels.locator('td').first())
+      ]);
+      assert.equal(new Set(colors).size, 4, 'Neutral, value, metadata and TYPE-only fills are visibly distinct');
+      assert.equal(await bg(labels.locator('td.merge-missing')), colors[0], 'Missing cells stay neutral');
+      assert.notEqual(await border(title.locator('.merge-value').first()), await border(mail.locator('.merge-value').first()));
+      assert.equal(await border(office.locator('.merge-value').first()), await border(mail.locator('.merge-value').first()),
+        'Metadata-only difference does not emphasize the value text box');
+      assert.notEqual(await border(labels.locator('.merge-types').first()), await border(phone.locator('.merge-types').first()));
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
     assert.deepEqual(await modal.locator('.merge-column-source').allTextContents(), ['a.vcf', 'b.vcf', 'c.vcf']);
     for (const [r, value] of [[mail, 'user@example.com'], [phone, '+49 123 45678']]) {
       const marker = r.locator('.merge-field').filter({ has: page.getByText('Exported spelling', { exact: true }) });
@@ -59,7 +92,7 @@ async function run() {
       await r.locator('.merge-include').nth(1).uncheck();
       assert.equal(await r.locator('.merge-include:checked').count(), 0);
       assert.equal(await r.locator('td.omitted').count(), 3);
-      await agreement(r, 'same', 'Same in all cards');
+      await agreement(r, 'same', '');
       await r.locator('.merge-include').last().check();
       assert.equal(await r.locator('.merge-include:checked').count(), 3);
       assert.equal(await r.locator('td.omitted').count(), 0);
@@ -73,12 +106,19 @@ async function run() {
     assert.equal(await office.locator('.merge-include:checked').count(), 3);
     const input = mail.locator('.merge-value').nth(1);
     await input.fill('different@example.com');
-    await agreement(mail, 'different', 'Values differ or are missing');
+    await agreement(mail, 'different', 'Different values');
+    assert.equal(await mail.locator('td[data-agreement="different"]').count(), 3);
     assert.ok(await input.evaluate(el => document.activeElement === el));
+    await input.fill('');
+    await agreement(mail, 'same', '');
     await input.fill('user@example.COM');
-    await agreement(mail, 'same', 'Same in all cards');
+    await agreement(mail, 'same', '');
+    const valueColor = await bg(title.locator('td').nth(1));
     await title.locator('.merge-include').nth(1).uncheck();
     assert.equal(await title.locator('td.omitted').count(), 1);
+    assert.notEqual(await bg(title.locator('td.omitted')), valueColor, 'Omitted conflict stays grey');
+    assert.equal(await title.locator('td.omitted[data-agreement="different"]').count(), 1,
+      'Omitted alternative retains conflict accent');
     await modal.getByRole('button', { name: 'Merge contacts', exact: true }).click();
     await page.locator('#tab-contacts').click();
     const download = page.waitForEvent('download');

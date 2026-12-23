@@ -10,6 +10,9 @@
   --accent: #1b74e4; --accent-dark: #1557b0; --danger: #d93025; --danger-dark: #a50e0e;
   --ok: #188038; --warn: #e37400; --line: #dadde1; --chip: #e4e6eb;
   --group: #eef3fc; --shadow: 0 1px 3px rgba(0,0,0,.12);
+  --review-value: #b24133; --review-value-bg: #fff0eb;
+  --review-meta: #95620d; --review-meta-bg: #fff6e3;
+  --review-label: #466b83; --review-label-bg: #edf5fa;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -17,6 +20,9 @@
     --accent: #4e9bff; --accent-dark: #2d7ef0; --danger: #ff6b60; --danger-dark: #ff867c;
     --ok: #4bc27a; --warn: #f5a623; --line: #3e4042; --chip: #3a3b3c;
     --group: #1f2c42; --shadow: 0 1px 3px rgba(0,0,0,.5);
+    --review-value: #ff9b88; --review-value-bg: #3e2c29;
+    --review-meta: #f5c276; --review-meta-bg: #372f21;
+    --review-label: #86afc8; --review-label-bg: #253541;
   }
 }
 * { box-sizing: border-box; }
@@ -98,11 +104,23 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-comparison th { text-transform: none; letter-spacing: normal; color: var(--ink); }
 .merge-comparison th .merge-help { font-size: .73rem; font-weight: 400; }
 .merge-comparison .merge-agreement { display: block; font-size: .72rem; margin-top: 3px; font-weight: 600; color: var(--muted); }
-.merge-comparison tr[data-agreement="same"] .merge-agreement { color: var(--ok); }
-.merge-comparison tr[data-agreement="different"] .merge-agreement,
-.merge-comparison tr[data-agreement="metadata"] .merge-agreement { color: var(--ink); border-left: 3px solid var(--accent); padding-left: 5px; }
+.merge-comparison .merge-agreement:empty { display: none; }
+.merge-comparison tr[data-agreement="different"] .merge-agreement { color: var(--review-value); }
+.merge-comparison tr[data-agreement="metadata"] .merge-agreement { color: var(--review-meta); }
+.merge-comparison tr[data-agreement="labels"] .merge-agreement { color: var(--review-label); }
 .merge-comparison td { background: var(--panel); }
 .merge-comparison tr:hover td { background: var(--panel); }
+.merge-comparison td[data-agreement="different"], .merge-comparison tr:hover td[data-agreement="different"] {
+  background: var(--review-value-bg); box-shadow: inset 3px 0 var(--review-value);
+}
+.merge-comparison td[data-agreement="different"] .merge-value { border-color: var(--review-value); }
+.merge-comparison td[data-agreement="metadata"], .merge-comparison tr:hover td[data-agreement="metadata"] {
+  background: var(--review-meta-bg); box-shadow: inset 2px 0 var(--review-meta);
+}
+.merge-comparison td[data-agreement="labels"], .merge-comparison tr:hover td[data-agreement="labels"] {
+  background: var(--review-label-bg);
+}
+.merge-comparison td[data-agreement="labels"] .merge-types { border-color: var(--review-label); }
 .merge-comparison thead th { position: sticky; top: 0; z-index: 2; background: var(--group); font-weight: 600; }
 .merge-comparison th:first-child { position: sticky; left: 0; background: var(--bg); z-index: 1; width: 140px; }
 .merge-comparison thead th:first-child { z-index: 3; background: var(--group); }
@@ -281,9 +299,9 @@ const I18N = {
     merge_interactive: 'Slå ihop markerade interaktivt',
     merge_title: 'Interaktiv sammanslagning',
     merge_instruction: 'Avmarkera gamla värden eller redigera fälten. Identiska fält markeras tillsammans. För FN och N väljs det vanligaste värdet (primärt kort vid lika antal); välj ett annat för att ersätta det.',
-    merge_agreement_same: 'Samma i alla kort',
-    merge_agreement_metadata: 'Etiketter/parametrar skiljer sig',
-    merge_agreement_different: 'Värden skiljer sig eller saknas',
+    merge_agreement_metadata: 'Olika metadata',
+    merge_agreement_labels: 'Olika TYPE-etiketter',
+    merge_agreement_different: 'Olika värden',
     merge_output_spelling: 'Exportformat',
     merge_card: 'Kort {0}',
     merge_primary: 'Primärt kort',
@@ -426,9 +444,9 @@ const I18N = {
     merge_interactive: 'Merge selected interactively',
     merge_title: 'Interactive merge',
     merge_instruction: 'Uncheck outdated values or edit fields. Identical fields are selected together. For FN and N, the most common value is selected (primary card breaks ties); choose another to replace it.',
-    merge_agreement_same: 'Same in all cards',
-    merge_agreement_metadata: 'Labels/parameters differ',
-    merge_agreement_different: 'Values differ or are missing',
+    merge_agreement_metadata: 'Different metadata',
+    merge_agreement_labels: 'Different TYPE labels',
+    merge_agreement_different: 'Different values',
     merge_output_spelling: 'Exported spelling',
     merge_card: 'Card {0}',
     merge_primary: 'Primary card',
@@ -1143,27 +1161,68 @@ function mergeColumnOrder(draft) {
 
 // Align each property kind into rows, matching shared values first even if
 // their input order differs. Remaining alternatives share rows by position.
+function mergeRowCompanions(card, p) {
+  return p.group ? card.props.filter(other => other !== p && other.group === p.group &&
+    hasPropertyContent(other, card.props)) : [];
+}
+
 function mergeRowValueKey(card, p, context) {
   return isLabeledProp(p) ? JSON.stringify(hasPropertyValue(p) ? labeledValueKey(p, context) :
-    ['metadata-only', metadataSignature(p, card.props.filter(other => p.group && other !== p && other.group === p.group &&
-      hasPropertyContent(other, card.props)).map(prop => ({ prop })))]) :
+    ['metadata-only', metadataSignature(p, mergeRowCompanions(card, p).map(prop => ({ prop })))]) :
     p.name === 'PHOTO' ? exactPropSig(Object.assign({}, p, { group: null })) : JSON.stringify([p.value, p.binary]);
 }
 
-// Agreement describes all source fields in the displayed row, independently
-// of the user's keep/omit decisions. Missing values are never an agreement.
+// Do not repeat a warning on an unchanged associated label merely because
+// its single, consolidatable owner has different mergeable TYPE labels.
+function mergeRowSelectionKey(card, prop, context) {
+  if (GROUP_LABEL_PROPS.includes(prop.name) && prop.group) {
+    const companions = mergeRowCompanions(card, prop);
+    const owners = companions.filter(p => !GROUP_LABEL_PROPS.includes(p.name));
+    if (owners.length === 1 && isLabeledProp(owners[0])) {
+      const owner = owners[0];
+      const withoutTypes = Object.assign({}, owner, { params: Object.assign({}, owner.params) });
+      delete withoutTypes.params.TYPE;
+      return JSON.stringify([comparisonLocalSig(prop, context), companions.map(p =>
+        comparisonLocalSig(p === owner ? withoutTypes : p, context)).sort()]);
+    }
+  }
+  return selectionKey(card, prop, context);
+}
+
+// Compare only actual information, independently of keep/omit decisions.
+// An absent field (including an empty editable placeholder) isn't a conflict.
 function mergeRowAgreement(draft, indices, context = draftPhoneContext(draft)) {
-  const props = indices.map((j, i) => j === null ? null : draft[i].props[j]);
-  if (!props.length || props.some((p, i) => !p || !hasPropertyContent(p, draft[i].props))) return 'different';
-  const first = selectionKey(draft[0], props[0], context);
-  if (props.every((p, i) => selectionKey(draft[i], p, context) === first)) return 'same';
+  const present = indices.flatMap((j, i) => {
+    const card = draft[i], prop = j === null ? null : card.props[j];
+    return prop && hasPropertyContent(prop, card.props) ? [{ card, prop }] : [];
+  });
+  if (present.length < 2) return 'same';
+  const first = mergeRowSelectionKey(present[0].card, present[0].prop, context);
+  if (present.every(({ card, prop }) => mergeRowSelectionKey(card, prop, context) === first)) return 'same';
   const valueKey = (card, p) => {
     if (p.name !== 'PHOTO') return mergeRowValueKey(card, p, context);
     const photo = photoForExport(p);
     return JSON.stringify([photo.value, photo.binary]);
   };
-  const value = valueKey(draft[0], props[0]);
-  return props.every((p, i) => valueKey(draft[i], p) === value) ? 'metadata' : 'different';
+  const value = valueKey(present[0].card, present[0].prop);
+  if (!present.every(({ card, prop }) => valueKey(card, prop) === value)) return 'different';
+
+  // Only TYPE differences on fields the merger can actually consolidate
+  // are routine. Non-TYPE parameters and differing grouped labels require
+  // a metadata choice, as do complex groups that cannot be consolidated.
+  const variants = present.map(({ card, prop }) => {
+    if (!isLabeledProp(prop)) return null;
+    const companions = mergeRowCompanions(card, prop);
+    if (companions.some(p => !GROUP_LABEL_PROPS.includes(p.name))) return null;
+    return {
+      metadata: metadataSignature(prop, companions.map(prop => ({ prop }))),
+      types: JSON.stringify(uniqueTypes((prop.params.TYPE || []).map(v => v.toUpperCase())).sort())
+    };
+  });
+  if (variants.every(v => v && v.metadata === variants[0].metadata)) {
+    return variants.every(v => v.types === variants[0].types) ? 'same' : 'labels';
+  }
+  return 'metadata';
 }
 
 function buildMergeRows(draft) {
@@ -2275,9 +2334,19 @@ function refreshDraftRows(statuses, entries = []) {
     // Keep cells in place while the user is typing; refresh the agreement of
     // the displayed values without moving the caret or losing scroll position.
     document.querySelectorAll('#merge-grid tr[data-merge-indices]').forEach(row => {
-      const agreement = mergeRowAgreement(state.mergeDraft, JSON.parse(row.dataset.mergeIndices), context);
+      const indices = JSON.parse(row.dataset.mergeIndices);
+      const agreement = mergeRowAgreement(state.mergeDraft, indices, context);
       row.dataset.agreement = agreement;
-      row.querySelector('.merge-agreement').textContent = t('merge_agreement_' + agreement);
+      const label = row.querySelector('.merge-agreement');
+      label.textContent = agreement === 'same' ? '' : t('merge_agreement_' + agreement);
+      if (agreement === 'same') row.cells[0].removeAttribute('aria-describedby');
+      else row.cells[0].setAttribute('aria-describedby', label.id);
+      state.mergeColumns.forEach((i, col) => {
+        const card = state.mergeDraft[i], j = indices[i];
+        const cell = row.cells[col + 1], prop = j === null ? null : card.props[j];
+        if (agreement !== 'same' && prop && hasPropertyContent(prop, card.props)) cell.dataset.agreement = agreement;
+        else cell.removeAttribute('data-agreement');
+      });
     });
   }
 }
@@ -2501,13 +2570,17 @@ function mergeComparisonHTML() {
     buildMergeRows(draft).map((row, i) => {
       const hint = { N: 'merge_n_hint', ADR: 'merge_adr_hint', ORG: 'merge_org_hint' }[row.name];
       const agreementId = 'merge-agreement-' + i;
-      return '<tr data-agreement="' + row.agreement + '" data-merge-indices="' + esc(JSON.stringify(row.indices)) + '"><th scope="row" aria-describedby="' + agreementId + '">' + esc(heading(row.name)) +
-        '<span class="merge-agreement" id="' + agreementId + '" aria-hidden="true">' + esc(t('merge_agreement_' + row.agreement)) + '</span>' +
+      const conflict = row.agreement !== 'same';
+      return '<tr data-agreement="' + row.agreement + '" data-merge-indices="' + esc(JSON.stringify(row.indices)) + '"><th scope="row"' +
+        (conflict ? ' aria-describedby="' + agreementId + '"' : '') + '>' + esc(heading(row.name)) +
+        '<span class="merge-agreement" id="' + agreementId + '" aria-hidden="true">' +
+        (conflict ? esc(t('merge_agreement_' + row.agreement)) : '') + '</span>' +
         (hint ? '<div class="merge-help">' + esc(t(hint)) + '</div>' : '') + '</th>' +
         columns.map(i => {
           const j = row.indices[i];
           return j === null ? '<td class="merge-missing">—</td>' :
-            '<td>' + mergeFieldHTML(draft[i].props[j], i, j) + '</td>';
+            '<td' + (conflict && hasPropertyContent(draft[i].props[j], draft[i].props) ? ' data-agreement="' + row.agreement + '"' : '') +
+            '>' + mergeFieldHTML(draft[i].props[j], i, j) + '</td>';
         }).join('') + '</tr>';
     }).join('') + '</tbody></table>';
 }

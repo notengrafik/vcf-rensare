@@ -571,9 +571,9 @@ eq('matching phone ignores separators and unambiguous dialing prefix', commonPho
 eq('common note agreed across all three cards', rowFor('NOTE', 'Same note').agreement, 'same');
 eq('different custom group label is a metadata disagreement', customMail.agreement, 'metadata');
 eq('different title is a value disagreement', rowFor('TITLE', 'Manager').agreement, 'different');
-eq('missing URL is a disagreement', rowFor('URL', 'https://example.com').agreement, 'different');
+eq('URL present in only one source is neutral', rowFor('URL', 'https://example.com').agreement, 'same');
 eq('same formatted name agreed across all cards', rowFor('FN', 'Same Contact').agreement, 'same');
-eq('missing structured name placeholders are not agreements', agreementRows().find(r => r.name === 'N').agreement, 'different');
+eq('missing structured name placeholders are neutral', agreementRows().find(r => r.name === 'N').agreement, 'same');
 const agreementResolved = () => V.resolveInteractiveMerge(agreementDraft);
 eq('best existing mail spelling and best spaced international phone spelling exported',
   [V.getValues(agreementResolved().contact, 'EMAIL'), V.getValues(agreementResolved().contact, 'TEL')],
@@ -603,10 +603,48 @@ V.synchronizeMergeSelection(agreementDraft, 1, commonMail.indices[1]);
 eq('restoring equivalent value restores row agreement', rowFor('EMAIL', 'User@EXAMPLE.com').agreement, 'same');
 editedMail.params.TYPE = ['HOME'];
 V.synchronizeMergeSelection(agreementDraft, 1, commonMail.indices[1]);
-eq('different standard labels flagged as metadata disagreement', rowFor('EMAIL', 'User@EXAMPLE.com').agreement, 'metadata');
+eq('different standard labels recognized as mergeable', rowFor('EMAIL', 'User@EXAMPLE.com').agreement, 'labels');
 V.setMergeFieldIncluded(agreementDraft, 1, commonMail.indices[1], false);
 ok('different TYPE contributes independently even with equivalent value',
   agreementDraft[0].props[commonMail.indices[0]].included && agreementDraft[2].props[commonMail.indices[2]].included);
+
+const sparseAgreement = V.createMergeDraft([
+  labeledCard(['ORG:Example','TITLE:Manager','EMAIL;TYPE=HOME:shared@example.com',
+    'TEL;PREF=1:+4912345678','ADR;LABEL="First Street":;;;;;;','NOTE:Only here']),
+  labeledCard(['NOTE:']),
+  labeledCard(['ORG:Example','TITLE:Director','EMAIL;TYPE=WORK:Shared@example.com',
+    'TEL;PREF=2:+49 123 45678','ADR;LABEL="Second Street":;;;;;;'])
+]);
+const sparseRow = name => V.buildMergeRows(sparseAgreement).find(r => r.name === name);
+eq('same organization wherever present is neutral', sparseRow('ORG').agreement, 'same');
+eq('different actual values still conflict when another source lacks the field', sparseRow('TITLE').agreement, 'different');
+eq('equivalent value with mergeable TYPE differences and missing source uses soft classification', sparseRow('EMAIL').agreement, 'labels');
+eq('conflicting non-TYPE parameters require a metadata choice, even with missing source', sparseRow('TEL').agreement, 'metadata');
+eq('different parameter-only formatted addresses are actual different information', sparseRow('ADR').agreement, 'different');
+eq('empty note is not a disagreement with a nonempty note', sparseRow('NOTE').agreement, 'same');
+const sparseTitle = sparseRow('TITLE');
+sparseAgreement[2].props[sparseTitle.indices[2]].value = ' ';
+eq('clearing one conflicting value leaves only one present, so no disagreement', sparseRow('TITLE').agreement, 'same');
+const complexAgreement = V.createMergeDraft([
+  labeledCard(['item1.TEL;TYPE=HOME:123456789','item1.EMAIL:shared@example.com']),
+  labeledCard(['item2.TEL;TYPE=WORK:123456789','item2.EMAIL:shared@example.com'])
+]);
+eq('complex groups cannot be labeled automatically mergeable',
+  V.buildMergeRows(complexAgreement).find(r => r.name === 'TEL').agreement, 'metadata');
+const sameLabelGroup = V.createMergeDraft([
+  labeledCard(['item1.TEL;TYPE=HOME:+4912345678','item1.X-ABLABEL:Desk']),
+  labeledCard(['item2.TEL;TYPE=WORK:+49 123 45678','item2.X-ABLABEL:Desk'])
+]);
+eq('mergeable owner TYPE differences do not repeat a warning on an unchanged custom label',
+  V.buildMergeRows(sameLabelGroup).find(r => r.name === 'X-ABLABEL').agreement, 'same');
+eq('owner still displays the subtle TYPE-only classification',
+  V.buildMergeRows(sameLabelGroup).find(r => r.name === 'TEL').agreement, 'labels');
+const photoAgreement = V.createMergeDraft([
+  labeledCard(['PHOTO;VALUE=URI;TYPE=JPEG:https://example.invalid/photo']),
+  labeledCard(['PHOTO;VALUE=URI;TYPE=PNG:https://example.invalid/photo'])
+]);
+eq('same photo reference with conflicting parameters is a metadata disagreement',
+  V.buildMergeRows(photoAgreement).find(r => r.name === 'PHOTO').agreement, 'metadata');
 
 const bestPhones = values => V.getValues(V.mergeContacts(values.map(value => labeledCard(['TEL:' + value]))), 'TEL');
 eq('national numbers prefer existing spaces', bestPhones(['012345678', '0123 45678']), ['0123 45678']);

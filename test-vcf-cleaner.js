@@ -1476,7 +1476,10 @@ ok('same names with different capitalization and empty N components do not block
   !V.hasNameConflict([labeledCard(['N:Contact;Same']), labeledCard(['N:CONTACT;SAME;;;'])]));
 ok('different structured names with same FN left for review',
   V.hasNameConflict([labeledCard(['N:Contact;Same;;;']), labeledCard(['N:Contact;Different;;;'])]));
-ok('safe high confidence group eligible', V.canAutoMergeGroup(V.findDuplicateGroups([labelA, labelB])[0]));
+ok('high confidence but conflicting labels and phone extensions not eligible', !V.canAutoMergeGroup(V.findDuplicateGroups([labelA, labelB])[0]));
+ok('safe high confidence group eligible', V.canAutoMergeGroup(V.findDuplicateGroups([
+  labeledCard(['EMAIL;TYPE=WORK:safe@example.net']), labeledCard(['EMAIL;TYPE=PREF:safe@example.net'])
+])[0]));
 ok('high confidence but conflicting names excluded', !V.canAutoMergeGroup({confidence:'high', autoMergeSafe:true, contacts:[interactiveA, interactiveB]}));
 ok('low confidence group never auto merged', !V.canAutoMergeGroup({confidence:'low', contacts:[labelA, labelB]}));
 const technical = labeledCard(['REV:20200101T000000Z', 'PRODID:app-one', 'UID:123']);
@@ -1486,6 +1489,53 @@ eq('multiple photos notice counts only active contacts', V.multiplePhotoContacts
 ok('CSV limitation notice when labels or photos exist', V.csvOmitsLabelsOrPhotos([labelA]) && V.csvOmitsLabelsOrPhotos([imageA]));
 ok('no CSV limitations notice for technical metadata alone', !V.csvOmitsLabelsOrPhotos([technical]));
 ok('no CSV notice for trashed cards', !V.csvOmitsLabelsOrPhotos([Object.assign({}, imageA, {trashed:true})]));
+
+console.log('== Merge recommendation ==');
+{
+  const review = (first, second) => V.mergeNeedsReview([labeledCard(first), labeledCard(second)]);
+  ok('identical contact fields need no interactive review', !review(['EMAIL:mail@example.org'], ['EMAIL:mail@example.org']));
+  ok('fields missing from one card do not require review', !review(['EMAIL:mail@example.org','NOTE:Only available here'], ['EMAIL:mail@example.org']));
+  ok('blank NOTE and populated NOTE do not conflict', !review(['NOTE:'], ['NOTE:Actual note']));
+  ok('effectively empty HTML note does not conflict with meaningful note',
+    !review(['X-ALT-NOTE;FMTTYPE=text/html:<html><body><div>&nbsp;</div></body></html>'],
+      ['X-ALT-NOTE;FMTTYPE=text/html:<html><body><div>Useful text</div></body></html>']));
+  ok('different emails require interactive review', review(['EMAIL:old@example.org'], ['EMAIL:new@example.org']));
+  ok('different phone values require interactive review', review(['TEL:+4912345678'], ['TEL:+4912345679']));
+  ok('different postal addresses require interactive review', review(['ADR:;;Old Street;City;;;DE'], ['ADR:;;New Street;City;;;DE']));
+  ok('different notes require interactive review', review(['NOTE:Old note'], ['NOTE:New note']));
+  ok('different organization values require interactive review', review(['ORG:Old organization'], ['ORG:New organization']));
+  ok('different photo references require interactive review',
+    review(['PHOTO;VALUE=URI:https://example.invalid/a.png'], ['PHOTO;VALUE=URI:https://example.invalid/b.png']));
+  ok('equivalent phone and email formatting is unproblematic',
+    !review(['TEL;TYPE=HOME:0123 45678','EMAIL;TYPE=HOME:Mail@Example.org'],
+      ['TEL;TYPE=WORK:+49 12345678','EMAIL;TYPE=PREF:mail@example.org']));
+  ok('compatible supplemental and TYPE parameters are unproblematic',
+    !review(['EMAIL;TYPE=WORK:mail@example.org'], ['EMAIL;TYPE=PREF;X-CN=Office:MAIL@example.org']));
+  ok('conflicting supplemental parameters require review',
+    review(['EMAIL;PREF=1:mail@example.org'], ['EMAIL;PREF=2:mail@example.org']));
+  ok('TECHNICAL and encoding metadata do not require review',
+    !review(['UID:first','REV:20200101T000000Z','NOTE;CHARSET=UTF-8:Actual note','SORT-STRING:Same Contact'],
+      ['UID:second','REV:20210101T000000Z','NOTE:Actual note','SORT-STRING:Same Contact']));
+  ok('whitespace-only differences need no review', !review(['NOTE:Actual   note'], ['NOTE:Actual note']));
+  ok('matching values in a different order need no review',
+    !review(['EMAIL:one@example.org','EMAIL:two@example.org'], ['EMAIL:two@example.org','EMAIL:one@example.org']));
+  ok('additional field of same kind with no competing counterpart needs no review',
+    !review(['EMAIL:one@example.org','EMAIL:two@example.org'], ['EMAIL:one@example.org']));
+  ok('distinct sort keys require review', review(['SORT-STRING:Contact First'], ['SORT-STRING:Contact Second']));
+  ok('different structured names need review', review(['N:Contact;Same;;;'], ['N:Contact;Other;;;']));
+  ok('cross-format conflicting name fields need review',
+    V.mergeNeedsReview([mk('Paul Maier',[],[]), V.parseVCF('BEGIN:VCARD\r\nVERSION:3.0\r\nN:Muller;Claire;;;\r\nEND:VCARD')[0]]));
+  ok('incompatible repeated metadata variants require review even if rows agree',
+    review(['EMAIL;PREF=1:mail@example.org','EMAIL;PREF=2:mail@example.org'],
+      ['EMAIL;PREF=1:mail@example.org','EMAIL;PREF=2:mail@example.org']));
+  const first = labeledCard(['EMAIL:group@example.org','TEL;TYPE=HOME:+49 12345678']);
+  const second = labeledCard(['EMAIL:group@example.org','TEL;TYPE=WORK:0123 45678']);
+  const third = labeledCard(['EMAIL:group@example.org','TEL:+49 12345679']);
+  const snapshot = JSON.stringify([first,second,third]);
+  ok('full group has a conflict', V.mergeNeedsReview([first,second,third]));
+  ok('selected subset can be merged without review', !V.mergeNeedsReview([first,second]));
+  ok('recommending a merge does not edit originals', JSON.stringify([first,second,third]) === snapshot);
+}
 
 console.log('== Stable merge column ordering ==');
 const sourceCards = [

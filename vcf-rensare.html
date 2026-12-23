@@ -334,7 +334,7 @@ const I18N = {
     move_to_trash: 'Flytta till papperskorgen',
     bulk_info: '{0} markerade',
     dupes_none: '🎉 Inga föreslagna dubbletter – din lista ser ren ut!',
-    safe_found: '{0} grupper med hög säkerhet hittades.',
+    safe_found: '{0} grupper kan slås ihop utan konflikter.',
     merge_safe: 'Slå ihop alla säkra grupper ({0})',
     group_count: '{0} kontakter',
     confidence_badge: 'Säkerhet: {0}',
@@ -438,7 +438,7 @@ const I18N = {
     toast_restored: 'Kontakt återställd.',
     toast_need_two: 'Markera minst två kontakter att slå ihop.',
     toast_merged: 'Slog ihop {0} kontakter till en. Sammanslagna kort ligger i papperskorgen om du ångrar dig.',
-    toast_no_safe: 'Inga grupper med hög säkerhet.',
+    toast_no_safe: 'Inga grupper kan slås ihop automatiskt.',
     toast_safe_merged: 'Slog ihop {0} säkra dubblettgrupper. Originalen ligger i papperskorgen.',
     toast_read_error: 'Kunde inte läsa {0}',
     toast_no_contacts: 'Inga kontakter hittades i filerna.',
@@ -494,7 +494,7 @@ const I18N = {
     move_to_trash: 'Move to trash',
     bulk_info: '{0} selected',
     dupes_none: '🎉 No suggested duplicates – your list looks clean!',
-    safe_found: '{0} groups with high confidence found.',
+    safe_found: '{0} groups can be merged without conflicts.',
     merge_safe: 'Merge all safe groups ({0})',
     group_count: '{0} contacts',
     confidence_badge: 'Confidence: {0}',
@@ -598,7 +598,7 @@ const I18N = {
     toast_restored: 'Contact restored.',
     toast_need_two: 'Select at least two contacts to merge.',
     toast_merged: 'Merged {0} contacts into one. The merged cards are in the trash if you change your mind.',
-    toast_no_safe: 'No high-confidence groups.',
+    toast_no_safe: 'No groups eligible for automatic merging.',
     toast_safe_merged: 'Merged {0} high-confidence duplicate groups. The originals are in the trash.',
     toast_read_error: 'Could not read {0}',
     toast_no_contacts: 'No contacts found in the files.',
@@ -2576,8 +2576,38 @@ function hasNameConflict(list) {
   return formatted.size > 1 || structured.size > 1;
 }
 
+// Use the editor's agreement rules for the recommendation. Empty HTML notes
+// that quick merge already omits are absent here too. Technical identifiers
+// and name-mirroring sort strings are handled silently as in the editor.
+function mergeNeedsReview(list) {
+  if (list.length < 2) return false;
+  if (hasNameConflict(list)) return true;
+  const draft = createMergeDraft(list.map(card => Object.assign({}, card, {
+    props: card.props.filter(p => !isEmptyHTMLNote(p) || hasDataParameters(p))
+  })), false);
+  const context = draftPhoneContext(draft);
+  for (const row of buildMergeRows(draft)) {
+    const review = mergeRowReview(draft, row.indices, null, context);
+    if (['different', 'alternative', 'metadata'].includes(review)) return true;
+  }
+  // An incompatible parameter variant can be split across otherwise
+  // matching rows (for example repeated fields in the same card). Check
+  // the actual quick-merge result as well as the aligned comparison.
+  const resolved = resolveInteractiveMerge(draft);
+  return resolved.entries.some(e => e.metadataVariants && e.metadataVariants.length > 1) ||
+    resolved.statuses.some((statuses, i) => statuses.some((status, j) => {
+      const p = draft[i].props[j];
+      return status === 'merge_other_singleton' && p.name !== 'UID' &&
+        !(p.name === 'SORT-STRING' && p.sortNameIndex !== undefined);
+    }));
+}
+
+function hasAutoMergeEvidence(g) {
+  return g.confidence === 'high' && g.autoMergeSafe === true;
+}
+
 function canAutoMergeGroup(g) {
-  return g.confidence === 'high' && g.autoMergeSafe === true && !hasNameConflict(g.contacts);
+  return hasAutoMergeEvidence(g) && !mergeNeedsReview(g.contacts);
 }
 
 function multiplePhotoContacts(contacts) {
@@ -2635,7 +2665,7 @@ function createFileImporter({ setStage, waitForPaint, onReadError, finish }) {
 const api = {
   parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, buildDuplicateIndex, mergeContacts, createFileImporter, hasPropertyValue, hasPropertyContent, meaningfulProps,
   createMergeDraft, resolveInteractiveMerge, chooseMergeVariant, findMergeVariant, preserveMergeMetadataChoice, omitMergeValue, editorSnapshot, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, mergeRowReview, mergeComponentReview, mergeColumnOrder, createEditDraft, editDraftProps, addCustomLabel,
-  photoInfo, photoThumbnailSource, hasNameConflict, canAutoMergeGroup,
+  photoInfo, photoThumbnailSource, hasNameConflict, mergeNeedsReview, canAutoMergeGroup,
   multiplePhotoContacts, csvOmitsLabelsOrPhotos,
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
   normPhone, phoneKey, buildPhoneMatchContext, normName, normEmail, stripDiacritics, unescapeText, escapeText,
@@ -2808,7 +2838,8 @@ function renderDupes() {
     view.innerHTML = '<div class="panel"><div class="empty">' + esc(t('dupes_none')) + '</div></div>';
     return;
   }
-  const safeCount = state.groups.filter(canAutoMergeGroup).length;
+  const needsReview = new Map(state.groups.map(g => [g.id, mergeNeedsReview(g.contacts)]));
+  const safeCount = state.groups.filter(g => hasAutoMergeEvidence(g) && !needsReview.get(g.id)).length;
   const reviewCount = state.groups.filter(g => g.confidence === 'high').length - safeCount;
   let html = '';
   if (reviewCount) html += '<p class="merge-help">' + esc(t('merge_review_count', reviewCount)) + '</p>';
@@ -2845,10 +2876,10 @@ function renderDupes() {
         '</dl></div>';
     });
     html += '</div><div class="group-foot">' +
-      '<button class="primary" data-action="merge-group" data-gid="' + esc(g.id) + '">' + esc(t('merge_selected', g.contacts.length)) + '</button>' +
-      '<button data-action="merge-group-interactive" data-gid="' + esc(g.id) + '">' + esc(t('merge_interactive')) + '</button>' +
+      '<button class="' + (needsReview.get(g.id) ? '' : 'primary') + '" data-action="merge-group" data-gid="' + esc(g.id) + '">' + esc(t('merge_selected', g.contacts.length)) + '</button>' +
+      '<button class="' + (needsReview.get(g.id) ? 'primary' : '') + '" data-action="merge-group-interactive" data-gid="' + esc(g.id) + '">' + esc(t('merge_interactive')) + '</button>' +
       '<button data-action="dismiss-group" data-gid="' + esc(g.id) + '">' + esc(t('dismiss_group')) + '</button>' +
-      (hasNameConflict(g.contacts) ? '<span class="merge-help">' + esc(t('merge_review_names')) + '</span>' : '') +
+      '<span class="merge-help group-name-conflict"' + (hasNameConflict(g.contacts) ? '' : ' hidden') + '>' + esc(t('merge_review_names')) + '</span>' +
       '</div></div>';
   }
   view.innerHTML = html;
@@ -3601,12 +3632,12 @@ function purgeContact(cid) {
   recompute();
 }
 
-function selectedGroupContacts(gid) {
+function selectedGroupContacts(gid, notify = true) {
   const g = state.groups.find(x => x.id === gid);
   if (!g) return;
   const checkedBoxes = Array.from(document.querySelectorAll('.dupe-check[data-gid="' + gid + '"]:checked'));
   const checked = checkedBoxes.map(cb => cb.dataset.cid);
-  if (checked.length < 2) { toast(t('toast_need_two'), true); return; }
+  if (checked.length < 2) { if (notify) toast(t('toast_need_two'), true); return; }
   const radio = document.querySelector('input[name="primary-' + gid + '"]:checked');
   let primaryId = radio ? radio.value : checked[0];
   if (checked.indexOf(primaryId) === -1) primaryId = checked[0];
@@ -3614,6 +3645,23 @@ function selectedGroupContacts(gid) {
   state.contacts.forEach(c => { byId[c.id] = c; });
   const ordered = [byId[primaryId]].concat(checked.filter(id => id !== primaryId).map(id => byId[id]));
   return { group: g, ordered };
+}
+
+// Keep the recommendation accurate when the user chooses a subset. Don't
+// reorder the buttons underneath the pointer or disturb other selections.
+function updateGroupMergeButtons(gid) {
+  const group = document.querySelector('.group-card[data-gid="' + gid + '"]');
+  if (!group) return;
+  const quick = group.querySelector('[data-action="merge-group"]');
+  const interactive = group.querySelector('[data-action="merge-group-interactive"]');
+  const count = group.querySelectorAll('.dupe-check:checked').length;
+  const selection = selectedGroupContacts(gid, false);
+  const review = selection && mergeNeedsReview(selection.ordered);
+  quick.disabled = interactive.disabled = !selection;
+  quick.textContent = t('merge_selected', count);
+  quick.classList.toggle('primary', !!selection && !review);
+  interactive.classList.toggle('primary', !!review);
+  group.querySelector('.group-name-conflict').hidden = !selection || !hasNameConflict(selection.ordered);
 }
 
 function mergeGroupById(gid) {
@@ -3803,6 +3851,7 @@ function initUI() {
   });
 
   document.addEventListener('change', e => {
+    if (e.target.classList && e.target.classList.contains('dupe-check')) updateGroupMergeButtons(e.target.dataset.gid);
     if (e.target.classList && e.target.classList.contains('sel-check')) {
       const id = e.target.dataset.cid;
       if (e.target.checked) state.selected.add(id); else state.selected.delete(id);

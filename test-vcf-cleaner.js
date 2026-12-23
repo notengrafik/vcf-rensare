@@ -926,6 +926,64 @@ const multiUID = V.createMergeDraft([labeledCard(['UID:first','UID:second']),lab
 eq('multiple UID properties in one source also use exclusive selection',
   multiUID.flatMap(c => c.props.filter(p => p.name === 'UID').map(p => p.included)), [true,false,false]);
 
+console.log('== Structured merge component editing ==');
+const structuredCard = compareCard([
+  'FN:Paul Max Maier',
+  String.raw`N:Maier\;Smith;Paul,Max;A\,B;Dr.;;Second surname;III`,
+  String.raw`ADR;TYPE=WORK;X-CN=Office:;Suite\, 2;Main Street\nAnnex,Other Street;Dresden;Sachsen;01067;DE;Room 4`,
+  String.raw`ORG:Maier\; GmbH;Sales;Europe\, West`
+]);
+const structuredOriginal = JSON.stringify(structuredCard);
+const structuredDraft = V.createMergeDraft([structuredCard]);
+const componentProp = name => structuredDraft[0].props.find(p => p.name === name);
+const cN = componentProp('N'), cADR = componentProp('ADR'), cORG = componentProp('ORG');
+eq('literal semicolon is decoded within name component', V.structuredComponentItems(cN,0), ['Maier;Smith']);
+eq('name list entries remain distinct', V.structuredComponentItems(cN,1), ['Paul','Max']);
+eq('escaped comma is one literal name', V.structuredComponentItems(cN,2), ['A,B']);
+eq('address supports newline and comma list separately', V.structuredComponentItems(cADR,2), ['Main Street\nAnnex','Other Street']);
+eq('extended N count includes imported extra fields', V.structuredComponentCount('N',[cN]), 7);
+eq('extended ADR count includes imported extra fields', V.structuredComponentCount('ADR',[cADR]), 8);
+eq('ordinary N displays five components', V.structuredComponentCount('N',[{value:'Family;Given;;;'}]), 5);
+eq('ordinary ADR displays seven components', V.structuredComponentCount('ADR',[{value:';;Street;City;;;'}]), 7);
+eq('ORG component count includes all hierarchy levels', V.structuredComponentCount('ORG',[cORG]), 3);
+eq('ORG displays at least organization and department', V.structuredComponentCount('ORG',[{value:'Acme'}]), 2);
+eq('Swedish component labels', V.structuredComponentLabel('N',0), 'Efternamn');
+V.setLang('en');
+eq('English labels for extended name and postal address',
+  [V.structuredComponentLabel('N',5),V.structuredComponentLabel('ADR',7),V.structuredComponentLabel('ORG',3)],
+  ['Secondary surname','Room/suite','Unit 3']);
+V.setLang('sv');
+V.setStructuredComponent(cN,0,0,'Maier; Jr., Test\\');
+V.setStructuredComponent(cN,1,1,'Maxwell');
+V.setStructuredComponent(cADR,2,0,'New Street, 12; Building\nRear');
+V.setStructuredComponent(cORG,3,0,'North; West');
+eq('editing one component does not rewrite other components', V.structuredComponentItems(cN,2), ['A,B']);
+eq('edited name preserves other list items', V.structuredComponentItems(cN,1), ['Paul','Maxwell']);
+eq('edited address preserves other list items', V.structuredComponentItems(cADR,2), ['New Street, 12; Building\nRear','Other Street']);
+eq('edited address retains parameters', cADR.params, {TYPE:['WORK'],'X-CN':['Office']});
+eq('extra organization unit is appended', V.structuredComponentItems(cORG,3), ['North; West']);
+const structuredResult = V.resolveInteractiveMerge(structuredDraft).contact;
+const structuredRoundtrip = V.parseVCF(V.serializeVCF([structuredResult]))[0];
+for (const name of ['N','ADR','ORG']) {
+  eq(name + ' retains escaped punctuation and list structure through export/import',
+    V.getValues(structuredRoundtrip,name), V.getValues(structuredResult,name));
+}
+eq('extended address room is not discarded when editing street', V.structuredComponentItems(V.getProps(structuredRoundtrip,'ADR')[0],7), ['Room 4']);
+eq('original contacts remain immutable', JSON.stringify(structuredCard), structuredOriginal);
+const emptyName = {name:'N', value:'', params:{}};
+V.setStructuredComponent(emptyName,1,0,'Given');
+eq('new structured name fills correct component positions', emptyName.value, ';Given;;;');
+const emptyOrg = {name:'ORG', value:'Acme', params:{}};
+V.setStructuredComponent(emptyOrg,2,0,'Division');
+eq('new organization unit inserts missing department separator', emptyOrg.value, 'Acme;;Division');
+V.setStructuredComponent(emptyOrg,2,0,'');
+eq('clearing newly added ORG unit restores initial value', emptyOrg.value, 'Acme');
+const listsVsLiteral = V.mergeContacts([
+  compareCard(['FN:Same','ADR:;;Street A,Street B;City;;;DE']),
+  compareCard(['FN:Same',String.raw`ADR:;;Street A\,Street B;City;;;DE`])
+]);
+eq('literal comma and list delimiter do not make addresses equivalent', V.getProps(listsVsLiteral,'ADR').length, 2);
+
 console.log('== Automatic sort keys ==');
 const sortCards = [
   compareCard(['FN:Paul Maier','N:Maier;Paul;;;','SORT-STRING:Paul Maier']),

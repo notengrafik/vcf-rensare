@@ -39,6 +39,7 @@ async function run() {
     // Data selectors also locate intentionally hidden rows.
     const row = name => modal.locator('.merge-comparison tbody tr[data-merge-name="' + name + '"]');
     const fn = row('FN'), n = row('N'), org = row('ORG'), email = row('EMAIL'), note = row('NOTE'), url = row('URL');
+    const orgComponent = org.locator('..').locator('tr[data-merge-component="0"]');
     const tel = row('TEL').filter({ has: page.locator('textarea').filter({ hasText: '+49 123 45678' }) });
     const sharedTel = row('TEL').filter({ has: page.locator('textarea').filter({ hasText: '555555555' }) });
     const toggle = modal.locator('#merge-toggle-matching');
@@ -73,7 +74,7 @@ async function run() {
       assert.notEqual(await bg(fn.locator('td').first()), await bg(org.locator('td').first()));
       assert.equal(await border(fn.locator('.merge-value').first()), await border(email.locator('.merge-value').first()),
         'Alternative values have no strong warning outline');
-      assert.notEqual(await border(org.locator('.merge-value').first()), await border(fn.locator('.merge-value').first()));
+      assert.notEqual(await border(orgComponent.locator('.merge-value').first()), await border(fn.locator('.merge-value').first()));
     }
     await page.emulateMedia({ colorScheme: 'light' });
     const originalNames = await rows.evaluateAll(rr => rr.map(r => r.dataset.mergeName + ':' + r.dataset.mergeIndices));
@@ -124,7 +125,7 @@ async function run() {
     assert.ok(await org.isVisible());
     await org.locator('.merge-include').last().check();
     assert.equal(await org.getAttribute('data-agreement'), 'different');
-    const edit = org.locator('.merge-value').last();
+    const edit = orgComponent.locator('.merge-value').last();
     await edit.fill('Maier GmbH');
     assert.equal(await org.getAttribute('data-agreement'), 'same');
     assert.ok(await edit.isVisible());

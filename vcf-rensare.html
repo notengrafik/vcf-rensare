@@ -105,7 +105,7 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-filter button[aria-expanded="false"] { background: var(--group); }
 .merge-grid { overflow: auto; max-height: 65vh; border: 1px solid var(--line); border-radius: 8px; margin-bottom: 12px; }
 .merge-comparison { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: .85rem; }
-.merge-comparison tr[hidden] { display: none; }
+.merge-comparison tr[hidden], .merge-comparison tbody[hidden] { display: none; }
 .merge-comparison th, .merge-comparison td { text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); padding: 6px 8px; overflow-wrap: anywhere; }
 .merge-comparison th { text-transform: none; letter-spacing: normal; color: var(--ink); }
 .merge-comparison th .merge-help { font-size: .73rem; font-weight: 400; }
@@ -131,7 +131,7 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-comparison thead th { position: sticky; top: 0; z-index: 2; background: var(--group); font-weight: 600; }
 .merge-comparison th:first-child { position: sticky; left: 0; background: var(--bg); z-index: 1; width: 140px; }
 .merge-comparison thead th:first-child { z-index: 3; background: var(--group); }
-.merge-comparison tr:last-child > * { border-bottom: 0; }
+.merge-comparison tbody:last-child tr:last-child > * { border-bottom: 0; }
 .merge-comparison tr > :last-child { border-right: 0; }
 .merge-comparison .merge-source { margin-top: 2px; font-weight: 400; }
 .merge-column-source { font-size: .85rem; font-weight: 700; }
@@ -149,6 +149,24 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-comparison .merge-spelling-note { font-size: .73rem; font-weight: 600; color: var(--ok); overflow-wrap: anywhere; }
 .merge-comparison .merge-spelling-note:empty { display: none; }
 .merge-comparison .merge-field-label:empty { display: none; }
+.merge-comparison .merge-component-row th, .merge-comparison .merge-component-row td {
+  padding: 1px 6px; border-bottom-color: var(--line);
+}
+.merge-comparison .merge-component-row th {
+  font-size: .73rem; font-weight: 500; vertical-align: middle;
+  padding-left: 16px; color: var(--muted);
+}
+.merge-comparison .merge-component-value {
+  display: block; width: 100%; padding: 2px 4px; border: 1px solid transparent; border-radius: 2px;
+  font-size: .83rem; margin: 0; min-height: 24px; max-height: 108px;
+  background: transparent; resize: none; field-sizing: content;
+}
+.merge-comparison .merge-component-value + .merge-component-value { margin-top: 2px; border-top: 1px solid var(--line); }
+.merge-comparison .merge-component-value:hover, .merge-comparison .merge-component-value:focus { resize: vertical; }
+.merge-comparison .merge-component-value:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
+.merge-comparison td.omitted .merge-component-value { color: var(--muted); background: var(--bg); }
+.merge-comparison .merge-add-org-unit { display: inline-block; margin-left: 4px; padding: 1px 5px; font-size: .72rem; }
+
 .merge-comparison .contact-photo { max-height: 112px; }
 .merge-field { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 8px; }
 .merge-field textarea { resize: vertical; min-height: 44px; margin: 4px 0; }
@@ -325,6 +343,13 @@ const I18N = {
     merge_n_hint: 'Efternamn;Förnamn;Ytterligare namn;Prefix;Suffix',
     merge_adr_hint: 'Box;Utökad adress;Gatuadress;Ort;Region;Postnummer;Land',
     merge_org_hint: 'Organisation;Avdelning (semikolon mellan delarna)',
+    merge_components_n: 'Efternamn;Förnamn;Ytterligare namn;Titel/prefix;Suffix;Andra efternamn;Generation',
+    merge_components_adr: 'Box;Utökad adress;Gatuadress;Ort;Region;Postnummer;Land;Rum;Lägenhet;Våning;Gatunummer;Gatunamn;Byggnad;Kvarter;Delområde;Distrikt;Landmärke;Väderstreck',
+    merge_components_org: 'Organisation;Avdelning',
+    merge_org_unit: 'Enhet {0}',
+    merge_add_org_unit: '+ Enhet',
+    merge_component_extra: 'Del {0}',
+    merge_component_item: 'Värde {0}',
     merge_keep: 'Behåll {0}',
     merge_kept: 'Behålls',
     merge_excluded: 'Utelämnas',
@@ -473,6 +498,13 @@ const I18N = {
     merge_n_hint: 'Family;Given;Additional;Prefix;Suffix',
     merge_adr_hint: 'PO box;Extended address;Street;City;Region;Postal code;Country',
     merge_org_hint: 'Organization;Department (semicolon between components)',
+    merge_components_n: 'Family name;Given name;Additional names;Prefix;Suffix;Secondary surname;Generation',
+    merge_components_adr: 'PO box;Extended address;Street;City;Region;Postal code;Country;Room/suite;Apartment;Floor;Street number;Street name;Building;Block;Subdistrict;District;Landmark;Direction',
+    merge_components_org: 'Organization;Department',
+    merge_org_unit: 'Unit {0}',
+    merge_add_org_unit: '+ Unit',
+    merge_component_extra: 'Component {0}',
+    merge_component_item: 'Value {0}',
     merge_keep: 'Keep {0}',
     merge_kept: 'Retained',
     merge_excluded: 'Omitted',
@@ -630,6 +662,52 @@ function decodeQP(str) {
 }
 
 const STRUCTURED_PROPS = ['N', 'ADR', 'ORG'];
+
+const STRUCTURED_MIN_COMPONENTS = { N: 5, ADR: 7, ORG: 2 };
+
+function structuredComponentItems(prop, index) {
+  const part = splitUnescaped(prop.value, ';')[index] || '';
+  // N and ADR allow lists within each component. ORG components are text.
+  return (prop.name === 'ORG' ? [part] : splitUnescaped(part, ',')).map(unescapeText);
+}
+
+function structuredComponentCount(name, props) {
+  // Display the traditional fields and all supplied extended components;
+  // never pad a v3 name/address out to the longer v4 extension by default.
+  return Math.max(STRUCTURED_MIN_COMPONENTS[name],
+    ...props.filter(p => p && !p.binary).map(p => splitUnescaped(p.value, ';').length));
+}
+
+function structuredComponentLabel(name, index) {
+  const labels = t('merge_components_' + name.toLowerCase()).split(';');
+  return labels[index] || (name === 'ORG' ? t('merge_org_unit', index) : t('merge_component_extra', index + 1));
+}
+
+function setStructuredComponent(prop, index, itemIndex, value) {
+  if (!STRUCTURED_PROPS.includes(prop.name) || prop.binary) return;
+  const parts = splitUnescaped(prop.value, ';');
+  const current = structuredComponentItems(prop, index);
+  if ((current[itemIndex] || '') === value) return;
+  while (parts.length <= index) parts.push('');
+  const items = prop.name === 'ORG' ? [parts[index]] : splitUnescaped(parts[index], ',');
+  while (items.length <= itemIndex) items.push('');
+  items[itemIndex] = escapeText(value);
+  parts[index] = items.join(',');
+  if (prop.name !== 'ORG') {
+    while (parts.length < STRUCTURED_MIN_COMPONENTS[prop.name]) parts.push('');
+  } else if (index === parts.length - 1 && value === '') {
+    // Clearing the last unit doesn't introduce a meaningless separator.
+    while (parts.length > 1 && parts[parts.length - 1] === '') parts.pop();
+  }
+  prop.value = parts.join(';');
+}
+
+function serializeStructuredValue(prop) {
+  return splitUnescaped(prop.value, ';').map(part =>
+    (prop.name === 'ORG' ? [part] : splitUnescaped(part, ','))
+      .map(item => escapeText(unescapeText(item))).join(',')).join(';');
+}
+
 
 function parseProperty(line) {
   let namePart = line;
@@ -1509,7 +1587,8 @@ function labeledValueKey(p, context) {
     return parsed ? ['phone', matchedPhone(parsed, context), parsed.extension] : ['raw', p.value];
   }
   if (p.name === 'EMAIL') return ['email', p.value.trim().toLowerCase()];
-  return ['address', splitUnescaped(p.value, ';').map(unescapeText)];
+  // Keep a comma-separated address list distinct from a literal escaped comma.
+  return ['address', splitUnescaped(p.value, ';').map(part => splitUnescaped(part, ',').map(unescapeText))];
 }
 
 function nonTypeParams(p) {
@@ -1999,7 +2078,7 @@ function serializeProp(p) {
   if (p.binary) raw = p.value.replace(/\s+/g, '');
   else if (p.name === 'PHOTO') raw = p.value.replace(/\r/g, '%0D').replace(/\n/g, '%0A');
   else if (STRUCTURED_PROPS.includes(p.name)) {
-    raw = splitUnescaped(p.value, ';').map(c => escapeText(unescapeText(c))).join(';');
+    raw = serializeStructuredValue(p);
   } else raw = escapeText(p.value);
   return s + ':' + raw;
 }
@@ -2152,6 +2231,7 @@ const api = {
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
   normPhone, phoneKey, buildPhoneMatchContext, normName, normEmail, stripDiacritics, unescapeText, escapeText,
   getValues, getProps, pairScore, contactKey, t, I18N,
+  structuredComponentItems, structuredComponentCount, structuredComponentLabel, setStructuredComponent,
   setLang: function (l) { LANG = (l === 'en' || l === 'sv') ? l : 'sv'; },
   getLang: function () { return LANG; }
 };
@@ -2423,7 +2503,9 @@ function refreshMergeVisibility() {
     if (hideable) eligible++;
     // A row that becomes non-conflicting during typing stays visible until
     // focus leaves it, so the filter never interrupts an edit.
-    row.hidden = state.mergeHideMatching && hideable && !row.contains(focused);
+    const group = row.closest('tbody');
+    row.hidden = state.mergeHideMatching && hideable && !group.contains(focused);
+    group.hidden = row.hidden;
     if (row.hidden) hidden++;
   });
   toggle.textContent = state.mergeHideMatching ? t('merge_show_matching', hidden) : t('merge_hide_matching', eligible);
@@ -2468,9 +2550,14 @@ function refreshDraftRows(statuses, entries = []) {
     const omitted = !mergeStatusRetained(status);
     row.classList.toggle('omitted', omitted);
     if (row.parentElement.tagName === 'TD') {
-      row.parentElement.classList.toggle('omitted', omitted);
-      // Do not suggest information loss for an empty placeholder or note.
-      row.parentElement.classList.toggle('omitted-value', omitted && !['merge_empty', 'merge_empty_html'].includes(status));
+      const cell = row.parentElement;
+      const cells = [cell, ...Array.from(cell.closest('tbody').querySelectorAll('tr[data-merge-component]'))
+        .map(tr => tr.cells[cell.cellIndex])];
+      for (const target of cells) {
+        target.classList.toggle('omitted', omitted);
+        // Do not suggest information loss for an empty placeholder or note.
+        target.classList.toggle('omitted-value', omitted && !['merge_empty', 'merge_empty_html'].includes(status));
+      }
     }
     row.querySelector('.merge-status').textContent = t(status);
     const label = mergePropertyLabel(p);
@@ -2518,11 +2605,28 @@ function refreshDraftRows(statuses, entries = []) {
       label.textContent = agreement === 'same' ? '' : t('merge_agreement_' + agreement);
       if (agreement === 'same') row.cells[0].removeAttribute('aria-describedby');
       else row.cells[0].setAttribute('aria-describedby', label.id);
+      const componentRows = Array.from(row.closest('tbody').querySelectorAll('tr[data-merge-component]'));
+      const differingComponents = new Set(componentRows.filter(tr => {
+        if (agreement !== 'different') return false;
+        const index = Number(tr.dataset.mergeComponent);
+        const values = new Set(indices.flatMap((j, i) => {
+          const card = state.mergeDraft[i], prop = j === null ? null : card.props[j];
+          return prop && !prop.binary && hasPropertyContent(prop, card.props)
+            ? [JSON.stringify(structuredComponentItems(prop, index))] : [];
+        }));
+        return values.size > 1;
+      }));
       state.mergeColumns.forEach((i, col) => {
         const card = state.mergeDraft[i], j = indices[i];
         const cell = row.cells[col + 1], prop = j === null ? null : card.props[j];
-        if (agreement !== 'same' && prop && hasPropertyContent(prop, card.props)) cell.dataset.agreement = agreement;
+        const present = prop && hasPropertyContent(prop, card.props);
+        if (agreement !== 'same' && present) cell.dataset.agreement = agreement;
         else cell.removeAttribute('data-agreement');
+        for (const tr of componentRows) {
+          const target = tr.cells[col + 1];
+          if (present && differingComponents.has(tr)) target.dataset.agreement = 'different';
+          else target.removeAttribute('data-agreement');
+        }
       });
     });
   }
@@ -2584,7 +2688,9 @@ function bindDraftInputs(form) {
         else p.included = el.checked;
       } else {
         if (el.classList.contains('merge-types')) setTypes(p, uniqueTypes(el.value.split(',').map(v => v.trim()).filter(Boolean)));
-        else p.value = el.value;
+        else if (el.classList.contains('merge-component-value')) {
+          setStructuredComponent(p, Number(el.dataset.mergeComponent), Number(el.dataset.mergeItem), el.value);
+        } else p.value = el.value;
         if (state.editorMode === 'merge') synchronizeMergeSelection(state.mergeDraft, i, j);
       }
     };
@@ -2614,10 +2720,23 @@ function bindDraftInputs(form) {
           // A consolidated field may be hidden by the view filter. Make
           // the focused control available for immediate undo.
           row.closest('tr').hidden = false;
+          row.closest('tbody').hidden = false;
           row.querySelector('.merge-include').focus();
           refreshMergeVisibility();
         }
       }
+      return;
+    }
+    const addUnit = e.target.closest('.merge-add-org-unit');
+    if (addUnit) {
+      const group = addUnit.closest('tbody');
+      const header = group.querySelector('tr[data-merge-indices]');
+      const index = group.querySelectorAll('tr[data-merge-component]').length;
+      group.insertAdjacentHTML('beforeend', mergeComponentRowHTML(
+        { name: 'ORG', indices: JSON.parse(header.dataset.mergeIndices) }, index));
+      updateDraftEditor();
+      group.lastElementChild.querySelector('.merge-component-value')?.focus({ preventScroll: true });
+      group.lastElementChild.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       return;
     }
     const el = e.target.closest('.merge-add-label, .edit-add-field');
@@ -2756,6 +2875,22 @@ function mergeCellLabel(p) {
     .map(k => k + '=' + p.params[k].join(','))].filter(Boolean).join(' · ');
 }
 
+function mergeComponentRowHTML(row, index) {
+  const label = structuredComponentLabel(row.name, index);
+  return '<tr class="merge-component-row" data-merge-component="' + index + '"><th scope="row">' + esc(label) + '</th>' +
+    state.mergeColumns.map(i => {
+      const j = row.indices[i];
+      if (j === null || state.mergeDraft[i].props[j].binary) return '<td></td>';
+      const p = state.mergeDraft[i].props[j];
+      const items = structuredComponentItems(p, index);
+      const attrs = ' data-merge-card="' + i + '" data-merge-prop="' + j + '" data-merge-component="' + index + '"';
+      return '<td>' + items.map((value, k) =>
+        '<textarea rows="1" class="merge-value merge-component-value"' + attrs + ' data-merge-item="' + k +
+        '" aria-label="' + esc(row.name + ' · ' + label + (items.length > 1 ? ' · ' + t('merge_component_item', k + 1) : '')) +
+        '">\n' + esc(value) + '</textarea>').join('') + '</td>';
+    }).join('') + '</tr>';
+}
+
 function mergeComparisonHTML() {
   const draft = state.mergeDraft;
   const columns = state.mergeColumns;
@@ -2767,27 +2902,32 @@ function mergeComparisonHTML() {
       return '<th scope="col"><div class="merge-column-source">' + esc(mergeSourceText(c)) + '</div>' +
         '<div class="merge-source">' + esc(t('merge_card', col + 1) + ' · ' + (c.originalName || t('no_name'))) + '</div>' +
         (i === 0 ? '<div class="merge-primary-marker">' + esc(t('merge_primary')) + '</div>' : '') + '</th>';
-    }).join('') + '</tr></thead><tbody>' +
+    }).join('') + '</tr></thead>' +
     buildMergeRows(draft).map((row, i) => {
-      const hint = { N: 'merge_n_hint', ADR: 'merge_adr_hint', ORG: 'merge_org_hint' }[row.name];
+      const props = row.indices.map((j, i) => j === null ? null : draft[i].props[j]);
+      const structured = STRUCTURED_PROPS.includes(row.name) && props.some(p => p && !p.binary);
+      const count = structured ? structuredComponentCount(row.name, props) : 0;
       const agreementId = 'merge-agreement-' + i;
       const agreement = mergeRowReview(draft, row.indices, null, context);
       const conflict = agreement !== 'same';
-      return '<tr data-merge-name="' + esc(row.name) + '" data-agreement="' + agreement + '" data-merge-indices="' + esc(JSON.stringify(row.indices)) + '"><th scope="row"' +
+      return '<tbody><tr data-merge-name="' + esc(row.name) + '" data-agreement="' + agreement + '" data-merge-indices="' + esc(JSON.stringify(row.indices)) +
+        '"><th scope="' + (structured ? 'rowgroup' : 'row') + '"' +
         (conflict ? ' aria-describedby="' + agreementId + '"' : '') + '>' + esc(heading(row.name)) +
+        (structured && row.name === 'ORG' ? '<button type="button" class="small merge-add-org-unit">' + esc(t('merge_add_org_unit')) + '</button>' : '') +
         '<span class="merge-agreement" id="' + agreementId + '" aria-hidden="true">' +
         (conflict ? esc(t('merge_agreement_' + agreement)) : '') + '</span>' +
-        (hint ? '<div class="merge-help">' + esc(t(hint)) + '</div>' : '') + '</th>' +
+        '</th>' +
         columns.map(i => {
           const j = row.indices[i];
           return j === null ? '<td class="merge-missing">—</td>' :
             '<td' + (conflict && hasPropertyContent(draft[i].props[j], draft[i].props) ? ' data-agreement="' + agreement + '"' : '') +
-            '>' + mergeFieldHTML(draft[i].props[j], i, j) + '</td>';
-        }).join('') + '</tr>';
-    }).join('') + '</tbody></table>';
+            '>' + mergeFieldHTML(draft[i].props[j], i, j, structured && !draft[i].props[j].binary) + '</td>';
+        }).join('') + '</tr>' +
+        Array.from({ length: count }, (_, index) => mergeComponentRowHTML(row, index)).join('') + '</tbody>';
+    }).join('') + '</table>';
 }
 
-function mergeFieldHTML(p, cardIndex, propIndex) {
+function mergeFieldHTML(p, cardIndex, propIndex, structured = false) {
   const key = cardIndex + '-' + propIndex;
   const label = mergePropertyLabel(p);
   const compact = state.editorMode === 'merge';
@@ -2802,7 +2942,7 @@ function mergeFieldHTML(p, cardIndex, propIndex) {
       (p.included && content ? ' checked' : '') +
       (!content ? ' disabled' : '') + ' aria-label="' + esc(t('merge_keep', label)) + '"><span class="merge-field-label">' + esc(displayLabel) + '</span>' +
       (compact ? '<span class="merge-status" id="merge-status-' + key + '"></span>' : '') + '</label>') +
-    (p.name === 'PHOTO' ? photoValueHTML(p) :
+    (structured ? '' : p.name === 'PHOTO' ? photoValueHTML(p) :
       p.binary || readonly ? '<div class="merge-help">' + esc(mergeValueText(p)) + '</div>' :
       (hint ? '<div class="merge-help" id="merge-hint-' + key + '">' + esc(t(hint)) + '</div>' : '') +
       '<textarea rows="' + (p.value.includes('\n') || p.name.includes('NOTE') ? 3 : compact && !['N', 'ADR', 'ORG'].includes(p.name) ? 1 : 2) +

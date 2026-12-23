@@ -646,6 +646,43 @@ const photoAgreement = V.createMergeDraft([
 eq('same photo reference with conflicting parameters is a metadata disagreement',
   V.buildMergeRows(photoAgreement).find(r => r.name === 'PHOTO').agreement, 'metadata');
 
+console.log('== Source review urgency ==');
+const reviewDraft = V.createMergeDraft([
+  compareCard(['FN:Paul Max Maier','N:Maier;Paul;Max;;','ORG:Maier GmbH']),
+  compareCard(['FN:Paul Max Maier','N:Maier;Paul;Max;;','ORG:Müller GmbH']),
+  compareCard(['FN:Paul Maier','N:Maier;Paul;Max;;'])
+]);
+const reviewRows = V.buildMergeRows(reviewDraft);
+const reviewFN = reviewRows.find(r => r.name === 'FN');
+const reviewORG = reviewRows.find(r => r.name === 'ORG');
+const reviewN = reviewRows.find(r => r.name === 'N');
+const review = row => V.mergeRowReview(reviewDraft, row.indices, V.resolveInteractiveMerge(reviewDraft).statuses);
+eq('different FN source values are still detected', reviewFN.agreement, 'different');
+eq('mutually exclusive name alternatives use lower urgency', review(reviewFN), 'alternative');
+eq('conflicting retained organizations need attention', review(reviewORG), 'different');
+eq('unchanged structured name is neutral for coloring', review(reviewN), 'same');
+V.setMergeFieldIncluded(reviewDraft, 1, reviewORG.indices[1], false);
+eq('manually resolving a disagreement reduces its urgency', review(reviewORG), 'alternative');
+V.setMergeFieldIncluded(reviewDraft, 1, reviewORG.indices[1], true);
+eq('reselecting a conflicting value restores higher urgency', review(reviewORG), 'different');
+V.setMergeFieldIncluded(reviewDraft, 0, reviewORG.indices[0], false);
+V.setMergeFieldIncluded(reviewDraft, 1, reviewORG.indices[1], false);
+eq('omitted disagreement remains visible as alternatives, not neutral', review(reviewORG), 'alternative');
+const separateUIDs = V.createMergeDraft([
+  labeledCard(['UID:first-id','UID:second-id']), labeledCard(['UID:first-id'])
+]);
+const separateUIDRows = V.buildMergeRows(separateUIDs).filter(r => r.name === 'UID');
+eq('different singleton values on separate rows remain visible alternatives',
+  separateUIDRows.map(r => V.mergeRowReview(separateUIDs, r.indices, V.resolveInteractiveMerge(separateUIDs).statuses)),
+  ['alternative','alternative']);
+const reviewAmbiguous = V.createMergeDraft(phoneCards(['0123456789','+49 123456789','+44 123456789']));
+const reviewAmbiguousRow = V.buildMergeRows(reviewAmbiguous).find(r => r.name === 'TEL');
+eq('ambiguous retained numbers are a real disagreement',
+  V.mergeRowReview(reviewAmbiguous, reviewAmbiguousRow.indices, V.resolveInteractiveMerge(reviewAmbiguous).statuses), 'different');
+V.setMergeFieldIncluded(reviewAmbiguous, 2, reviewAmbiguousRow.indices[2], false);
+eq('remaining national and international numbers now resolve to one value',
+  V.mergeRowReview(reviewAmbiguous, reviewAmbiguousRow.indices, V.resolveInteractiveMerge(reviewAmbiguous).statuses), 'alternative');
+
 const bestPhones = values => V.getValues(V.mergeContacts(values.map(value => labeledCard(['TEL:' + value]))), 'TEL');
 eq('national numbers prefer existing spaces', bestPhones(['012345678', '0123 45678']), ['0123 45678']);
 eq('international spelling wins over more spaced national', bestPhones(['0123 45 678', '+4912345678']), ['+4912345678']);

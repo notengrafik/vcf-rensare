@@ -117,8 +117,10 @@ async function run() {
     await title.locator('.merge-include').nth(1).uncheck();
     assert.equal(await title.locator('td.omitted').count(), 1);
     assert.notEqual(await bg(title.locator('td.omitted')), valueColor, 'Omitted conflict stays grey');
-    assert.equal(await title.locator('td.omitted[data-agreement="different"]').count(), 1,
-      'Omitted alternative retains conflict accent');
+    await agreement(title, 'alternative', 'Alternatives');
+    assert.equal(await title.locator('td.omitted[data-agreement="alternative"]').count(), 1,
+      'Resolved conflict uses lower-emphasis alternatives styling');
+    assert.notEqual(await bg(title.locator('td').first()), valueColor);
     await modal.getByRole('button', { name: 'Merge contacts', exact: true }).click();
     await page.locator('#tab-contacts').click();
     const download = page.waitForEvent('download');

@@ -13,6 +13,7 @@
   --review-value: #b24133; --review-value-bg: #fff0eb;
   --review-meta: #95620d; --review-meta-bg: #fff6e3;
   --review-label: #466b83; --review-label-bg: #edf5fa;
+  --review-alternative-bg: #f0f2f6;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -23,6 +24,7 @@
     --review-value: #ff9b88; --review-value-bg: #3e2c29;
     --review-meta: #f5c276; --review-meta-bg: #372f21;
     --review-label: #86afc8; --review-label-bg: #253541;
+    --review-alternative-bg: #2b3038;
   }
 }
 * { box-sizing: border-box; }
@@ -98,8 +100,12 @@ td .sub { color: var(--muted); font-size: .8rem; }
 
 .modal-box.merge-modal { max-width: 1300px; margin-top: 0; }
 .merge-modal h3 { margin: 0 0 8px; }
+.merge-filter { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+.merge-filter button:not(:disabled) { color: var(--accent); border-color: var(--accent); font-weight: 600; }
+.merge-filter button[aria-expanded="false"] { background: var(--group); }
 .merge-grid { overflow: auto; max-height: 65vh; border: 1px solid var(--line); border-radius: 8px; margin-bottom: 12px; }
 .merge-comparison { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: .85rem; }
+.merge-comparison tr[hidden] { display: none; }
 .merge-comparison th, .merge-comparison td { text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); padding: 6px 8px; overflow-wrap: anywhere; }
 .merge-comparison th { text-transform: none; letter-spacing: normal; color: var(--ink); }
 .merge-comparison th .merge-help { font-size: .73rem; font-weight: 400; }
@@ -108,6 +114,7 @@ td .sub { color: var(--muted); font-size: .8rem; }
 .merge-comparison tr[data-agreement="different"] .merge-agreement { color: var(--review-value); }
 .merge-comparison tr[data-agreement="metadata"] .merge-agreement { color: var(--review-meta); }
 .merge-comparison tr[data-agreement="labels"] .merge-agreement { color: var(--review-label); }
+.merge-comparison tr[data-agreement="alternative"] .merge-agreement { color: var(--muted); }
 .merge-comparison td { background: var(--panel); }
 .merge-comparison tr:hover td { background: var(--panel); }
 .merge-comparison td[data-agreement="different"], .merge-comparison tr:hover td[data-agreement="different"] {
@@ -121,6 +128,9 @@ td .sub { color: var(--muted); font-size: .8rem; }
   background: var(--review-label-bg);
 }
 .merge-comparison td[data-agreement="labels"] .merge-types { border-color: var(--review-label); }
+.merge-comparison td[data-agreement="alternative"], .merge-comparison tr:hover td[data-agreement="alternative"] {
+  background: var(--review-alternative-bg);
+}
 .merge-comparison thead th { position: sticky; top: 0; z-index: 2; background: var(--group); font-weight: 600; }
 .merge-comparison th:first-child { position: sticky; left: 0; background: var(--bg); z-index: 1; width: 140px; }
 .merge-comparison thead th:first-child { z-index: 3; background: var(--group); }
@@ -302,6 +312,9 @@ const I18N = {
     merge_agreement_metadata: 'Olika metadata',
     merge_agreement_labels: 'Olika TYPE-etiketter',
     merge_agreement_different: 'Olika värden',
+    merge_agreement_alternative: 'Alternativ',
+    merge_hide_matching: 'Dölj fält utan avvikelser ({0})',
+    merge_show_matching: 'Visa alla fält ({0} dolda)',
     merge_output_spelling: 'Exportformat',
     merge_card: 'Kort {0}',
     merge_primary: 'Primärt kort',
@@ -447,6 +460,9 @@ const I18N = {
     merge_agreement_metadata: 'Different metadata',
     merge_agreement_labels: 'Different TYPE labels',
     merge_agreement_different: 'Different values',
+    merge_agreement_alternative: 'Alternatives',
+    merge_hide_matching: 'Hide non-conflicting fields ({0})',
+    merge_show_matching: 'Show all fields ({0} hidden)',
     merge_output_spelling: 'Exported spelling',
     merge_card: 'Card {0}',
     merge_primary: 'Primary card',
@@ -1191,6 +1207,12 @@ function mergeRowSelectionKey(card, prop, context) {
 
 // Compare only actual information, independently of keep/omit decisions.
 // An absent field (including an empty editable placeholder) isn't a conflict.
+function mergeRowComparisonValue(card, p, context) {
+  if (p.name !== 'PHOTO') return mergeRowValueKey(card, p, context);
+  const photo = photoForExport(p);
+  return JSON.stringify([photo.value, photo.binary]);
+}
+
 function mergeRowAgreement(draft, indices, context = draftPhoneContext(draft)) {
   const present = indices.flatMap((j, i) => {
     const card = draft[i], prop = j === null ? null : card.props[j];
@@ -1199,13 +1221,8 @@ function mergeRowAgreement(draft, indices, context = draftPhoneContext(draft)) {
   if (present.length < 2) return 'same';
   const first = mergeRowSelectionKey(present[0].card, present[0].prop, context);
   if (present.every(({ card, prop }) => mergeRowSelectionKey(card, prop, context) === first)) return 'same';
-  const valueKey = (card, p) => {
-    if (p.name !== 'PHOTO') return mergeRowValueKey(card, p, context);
-    const photo = photoForExport(p);
-    return JSON.stringify([photo.value, photo.binary]);
-  };
-  const value = valueKey(present[0].card, present[0].prop);
-  if (!present.every(({ card, prop }) => valueKey(card, prop) === value)) return 'different';
+  const value = mergeRowComparisonValue(present[0].card, present[0].prop, context);
+  if (!present.every(({ card, prop }) => mergeRowComparisonValue(card, prop, context) === value)) return 'different';
 
   // Only TYPE differences on fields the merger can actually consolidate
   // are routine. Non-TYPE parameters and differing grouped labels require
@@ -1223,6 +1240,48 @@ function mergeRowAgreement(draft, indices, context = draftPhoneContext(draft)) {
     return variants.every(v => v.types === variants[0].types) ? 'same' : 'labels';
   }
   return 'metadata';
+}
+
+function mergeStatusRetained(status) {
+  return ['merge_kept', 'merge_duplicate', 'merge_consolidated', 'merge_other_metadata'].includes(status);
+}
+
+function retainedPhoneMatchContext(draft, statuses) {
+  return buildPhoneMatchContext(draft.flatMap((card, i) => card.props
+    .filter((p, j) => p.name === 'TEL' && mergeStatusRetained(statuses[i][j]))
+    .map(p => p.value)));
+}
+
+// Keep source disagreement separate from its urgency. A mutually exclusive
+// field already has an explicit winner; multiple retained different values
+// need more attention. Manually resolving a conflict reduces its urgency
+// but does not make the original alternatives eligible for hiding.
+function mergeRowReview(draft, indices, statuses, context = draftPhoneContext(draft), retainedContext) {
+  const agreement = mergeRowAgreement(draft, indices, context);
+  const present = indices.flatMap((j, i) => {
+    const card = draft[i], prop = j === null ? null : card.props[j];
+    return prop && hasPropertyContent(prop, card.props) ? [{ card, prop, i, j }] : [];
+  });
+  if (present.length && isSingletonMergeProp(present[0].prop)) {
+    if (agreement === 'different') return 'alternative';
+    // Malformed imports can put two distinct UID/FN values in separate
+    // rows. Keep both choices visible even if each row itself agrees.
+    if (agreement === 'same') {
+      const name = present[0].prop.name;
+      const choices = new Set(draft.flatMap(card => card.props
+        .filter(p => p.name === name && hasPropertyContent(p, card.props))
+        .map(p => selectionKey(card, p, context))));
+      if (choices.size > 1) return 'alternative';
+    }
+  }
+  if (agreement !== 'different' || !statuses) return agreement;
+  // Use the effective retained phone context: removing an international
+  // competitor can resolve a formerly ambiguous national number.
+  const activeContext = retainedContext || retainedPhoneMatchContext(draft, statuses);
+  const retainedValues = new Set(present
+    .filter(({ i, j }) => mergeStatusRetained(statuses[i][j]))
+    .map(({ card, prop }) => mergeRowComparisonValue(card, prop, activeContext)));
+  return retainedValues.size > 1 ? 'different' : 'alternative';
 }
 
 function buildMergeRows(draft) {
@@ -2018,7 +2077,7 @@ function createFileImporter({ setStage, waitForPaint, onReadError, finish }) {
 
 const api = {
   parseVCF, serializeVCF, serializeCSV, findDuplicateGroups, mergeContacts, createFileImporter, hasPropertyValue, hasPropertyContent, meaningfulProps,
-  createMergeDraft, resolveInteractiveMerge, chooseMergeVariant, findMergeVariant, preserveMergeMetadataChoice, omitMergeValue, editorSnapshot, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, mergeColumnOrder, createEditDraft, editDraftProps, addCustomLabel,
+  createMergeDraft, resolveInteractiveMerge, chooseMergeVariant, findMergeVariant, preserveMergeMetadataChoice, omitMergeValue, editorSnapshot, isEmptyHTMLNote, setMergeFieldIncluded, synchronizeMergeSelection, buildMergeRows, mergeRowReview, mergeColumnOrder, createEditDraft, editDraftProps, addCustomLabel,
   photoInfo, photoThumbnailSource, hasNameConflict, canAutoMergeGroup,
   multiplePhotoContacts, csvOmitsLabelsOrPhotos,
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
@@ -2040,6 +2099,7 @@ const state = {
   selected: new Set(),
   mergeDraft: null,
   mergeColumns: [],
+  mergeHideMatching: false,
   editorMode: null,
   editorInitial: null,
   omittedTypes: new Map(),
@@ -2277,6 +2337,38 @@ function associatedLabelText(card, p) {
     other.name === 'X-ABLABEL').map(other => other.value).filter(Boolean).join(' · ');
 }
 
+function refreshMergeVisibility() {
+  const toggle = document.getElementById('merge-toggle-matching');
+  if (!toggle) return;
+  const focused = document.activeElement;
+  let eligible = 0, hidden = 0;
+  document.querySelectorAll('#merge-grid tr[data-merge-indices]').forEach(row => {
+    const hideable = row.dataset.agreement === 'same' && row.dataset.mergeName !== 'N';
+    if (hideable) eligible++;
+    // A row that becomes non-conflicting during typing stays visible until
+    // focus leaves it, so the filter never interrupts an edit.
+    row.hidden = state.mergeHideMatching && hideable && !row.contains(focused);
+    if (row.hidden) hidden++;
+  });
+  toggle.textContent = state.mergeHideMatching ? t('merge_show_matching', hidden) : t('merge_hide_matching', eligible);
+  toggle.setAttribute('aria-expanded', String(!state.mergeHideMatching));
+  toggle.disabled = !state.mergeHideMatching && eligible === 0;
+  const panel = document.getElementById('merge-label-preview');
+  if (panel) {
+    let visible = 0;
+    panel.querySelectorAll('.merge-label-result[data-contributors]').forEach(result => {
+      const sourceRows = JSON.parse(result.dataset.contributors).map(({ cardIndex, propIndex }) => {
+        const field = document.getElementById('merge-field-' + cardIndex + '-' + propIndex);
+        return field && field.closest('tr');
+      });
+      result.hidden = state.mergeHideMatching && !result.contains(focused) &&
+        sourceRows.length > 0 && sourceRows.every(row => row && row.hidden);
+      if (!result.hidden) visible++;
+    });
+    panel.hidden = visible === 0;
+  }
+}
+
 function refreshDraftRows(statuses, entries = []) {
   const spellingNotes = new Map();
   for (const e of entries) {
@@ -2297,7 +2389,7 @@ function refreshDraftRows(statuses, entries = []) {
     if (!row) return;
     const status = statuses[i][j];
     row.dataset.status = status;
-    const omitted = !['merge_kept', 'merge_duplicate', 'merge_consolidated', 'merge_other_metadata'].includes(status);
+    const omitted = !mergeStatusRetained(status);
     row.classList.toggle('omitted', omitted);
     if (row.parentElement.tagName === 'TD') row.parentElement.classList.toggle('omitted', omitted);
     row.querySelector('.merge-status').textContent = t(status);
@@ -2331,11 +2423,12 @@ function refreshDraftRows(statuses, entries = []) {
   }));
   if (state.editorMode === 'merge') {
     const context = draftPhoneContext(state.mergeDraft);
+    const retainedContext = retainedPhoneMatchContext(state.mergeDraft, statuses);
     // Keep cells in place while the user is typing; refresh the agreement of
     // the displayed values without moving the caret or losing scroll position.
     document.querySelectorAll('#merge-grid tr[data-merge-indices]').forEach(row => {
       const indices = JSON.parse(row.dataset.mergeIndices);
-      const agreement = mergeRowAgreement(state.mergeDraft, indices, context);
+      const agreement = mergeRowReview(state.mergeDraft, indices, statuses, context, retainedContext);
       row.dataset.agreement = agreement;
       const label = row.querySelector('.merge-agreement');
       label.textContent = agreement === 'same' ? '' : t('merge_agreement_' + agreement);
@@ -2362,6 +2455,13 @@ function updateDraftEditor() {
 }
 
 function bindDraftInputs(form) {
+  if (form.id === 'merge-form') form.addEventListener('focusout', e => {
+    if (state.mergeHideMatching && e.target.closest('#merge-grid, #merge-label-preview')) {
+      // Wait until the browser has settled focus (possibly in another
+      // control in the same row) before hiding a newly resolved row.
+      requestAnimationFrame(() => { if (form.isConnected) refreshMergeVisibility(); });
+    }
+  });
   form.addEventListener('input', e => {
     const el = e.target;
     if (el.matches('.photo-first')) {
@@ -2410,6 +2510,11 @@ function bindDraftInputs(form) {
     updateDraftEditor();
   });
   form.addEventListener('click', e => {
+    if (e.target.closest('#merge-toggle-matching')) {
+      state.mergeHideMatching = !state.mergeHideMatching;
+      refreshMergeVisibility();
+      return;
+    }
     const omit = e.target.closest('.merge-omit-copies');
     if (omit) {
       const resolved = resolveInteractiveMerge(state.mergeDraft, state.omittedTypes, state.preferredPhotoKey, state.preferredVariants);
@@ -2421,7 +2526,13 @@ function bindDraftInputs(form) {
         // source field so the user can reselect copies if needed.
         const first = entry.contributors[0];
         const row = document.getElementById('merge-field-' + first.cardIndex + '-' + first.propIndex);
-        if (row) row.querySelector('.merge-include').focus();
+        if (row) {
+          // A consolidated field may be hidden by the view filter. Make
+          // the focused control available for immediate undo.
+          row.closest('tr').hidden = false;
+          row.querySelector('.merge-include').focus();
+          refreshMergeVisibility();
+        }
       }
       return;
     }
@@ -2450,8 +2561,13 @@ function bindDraftInputs(form) {
       document.getElementById('draft-fields-' + i).insertAdjacentHTML('beforeend', mergeFieldHTML(card.props[j], i, j));
       if (el.classList.contains('merge-add-label')) el.remove();
     }
+    const input = document.getElementById('merge-field-' + i + '-' + j).querySelector('.merge-value');
+    // Pin the new row through the focus-aware filter while its value is
+    // still empty. In particular, adding a label must not hide its editor.
+    if (state.editorMode === 'merge') input.focus({ preventScroll: true });
     updateDraftEditor();
-    document.getElementById('merge-field-' + i + '-' + j).querySelector('.merge-value').focus();
+    if (state.editorMode === 'merge') input.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    else input.focus();
   });
 }
 
@@ -2559,6 +2675,7 @@ function mergeCellLabel(p) {
 function mergeComparisonHTML() {
   const draft = state.mergeDraft;
   const columns = state.mergeColumns;
+  const context = draftPhoneContext(draft);
   const heading = name => name === 'FN' ? t('merge_fn') : name === 'N' ? t('merge_n') : name;
   return '<table class="merge-comparison" style="min-width:' + (140 + 230 * draft.length) + 'px">' +
     '<thead><tr><th scope="col">' + esc(t('merge_field')) + '</th>' + columns.map((i, col) => {
@@ -2570,16 +2687,17 @@ function mergeComparisonHTML() {
     buildMergeRows(draft).map((row, i) => {
       const hint = { N: 'merge_n_hint', ADR: 'merge_adr_hint', ORG: 'merge_org_hint' }[row.name];
       const agreementId = 'merge-agreement-' + i;
-      const conflict = row.agreement !== 'same';
-      return '<tr data-agreement="' + row.agreement + '" data-merge-indices="' + esc(JSON.stringify(row.indices)) + '"><th scope="row"' +
+      const agreement = mergeRowReview(draft, row.indices, null, context);
+      const conflict = agreement !== 'same';
+      return '<tr data-merge-name="' + esc(row.name) + '" data-agreement="' + agreement + '" data-merge-indices="' + esc(JSON.stringify(row.indices)) + '"><th scope="row"' +
         (conflict ? ' aria-describedby="' + agreementId + '"' : '') + '>' + esc(heading(row.name)) +
         '<span class="merge-agreement" id="' + agreementId + '" aria-hidden="true">' +
-        (conflict ? esc(t('merge_agreement_' + row.agreement)) : '') + '</span>' +
+        (conflict ? esc(t('merge_agreement_' + agreement)) : '') + '</span>' +
         (hint ? '<div class="merge-help">' + esc(t(hint)) + '</div>' : '') + '</th>' +
         columns.map(i => {
           const j = row.indices[i];
           return j === null ? '<td class="merge-missing">—</td>' :
-            '<td' + (conflict && hasPropertyContent(draft[i].props[j], draft[i].props) ? ' data-agreement="' + row.agreement + '"' : '') +
+            '<td' + (conflict && hasPropertyContent(draft[i].props[j], draft[i].props) ? ' data-agreement="' + agreement + '"' : '') +
             '>' + mergeFieldHTML(draft[i].props[j], i, j) + '</td>';
         }).join('') + '</tr>';
     }).join('') + '</tbody></table>';
@@ -2642,7 +2760,7 @@ function updateMergePreview() {
   panel.innerHTML = consolidated.length ? '<h3>' + esc(t('merge_labels')) + '</h3>' +
     (consolidated.some(e => e.metadataVariants.length > 1) ? '<p class="merge-help">' + esc(t('merge_metadata_hint')) + '</p>' : '') +
     consolidated.map(e =>
-    '<div class="merge-label-result"><strong>' + esc(e.prop.name + ' · ' + e.prop.value) + '</strong>' +
+    '<div class="merge-label-result" data-contributors="' + esc(JSON.stringify(e.contributors)) + '"><strong>' + esc(e.prop.name + ' · ' + e.prop.value) + '</strong>' +
     '<button type="button" class="small merge-omit-copies" data-label-key="' + esc(e.labelKey) + '">' + esc(t('merge_omit_copies')) + '</button>' +
     '<div class="merge-help">' + esc(Array.from(new Set(e.contributors.map(c => mergeCardLabel(c.cardIndex)))).join(' · ')) + '</div>' +
     '<div class="merge-label-options">' + e.types.map(type => '<label><input type="checkbox" class="merge-label-choice" data-label-key="' +
@@ -2650,6 +2768,7 @@ function updateMergePreview() {
       ((state.omittedTypes.get(e.labelKey) || new Set()).has(type.toUpperCase()) ? '' : ' checked') +
       '> ' + esc(type) + '</label>').join('') + '</div></div>').join('') : '';
   document.getElementById('merge-submit').disabled = !resolved.valid;
+  refreshMergeVisibility();
 }
 
 function openInteractiveMerge(gid, trigger) {
@@ -2665,7 +2784,8 @@ function openInteractiveMerge(gid, trigger) {
   const modal = document.getElementById('modal');
   modal.innerHTML = '<div class="modal-box merge-modal"><h2 id="merge-title" tabindex="-1">' + esc(t('merge_title')) +
     '</h2><p>' + esc(t('merge_instruction')) + '</p>' +
-    '<form id="merge-form"><div class="merge-grid" id="merge-grid">' + mergeComparisonHTML() + '</div>' +
+    '<form id="merge-form"><div class="merge-filter"><button type="button" id="merge-toggle-matching" aria-controls="merge-grid" aria-expanded="true">' +
+    esc(t('merge_hide_matching', 0)) + '</button></div><div class="merge-grid" id="merge-grid">' + mergeComparisonHTML() + '</div>' +
     '<div class="merge-auto-names" id="merge-auto-names" aria-live="polite"></div>' +
     '<section class="merge-preview" id="merge-label-preview" hidden></section>' +
     '<section class="merge-preview" id="photo-choices" hidden></section>' +

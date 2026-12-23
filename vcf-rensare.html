@@ -819,6 +819,66 @@ function parseVCF(text, sourceFile) {
   }));
 }
 
+// Whitespace is a comparison aid, not a rewrite of imported contact text.
+// Preserve internal line breaks and distinguish structured/list separators.
+function normalizeSpaces(value) {
+  return value.trim().replace(/[^\S\r\n\u2028\u2029]+/g, ' ');
+}
+
+function normalizedEmailSpaces(value) {
+  const trimmed = value.trim();
+  // A quoted local part can contain intentional spaces; do not identify
+  // two different mailboxes merely because their quoted spelling is similar.
+  return trimmed.startsWith('"') || /^mailto:/i.test(trimmed) ? trimmed : normalizeSpaces(trimmed);
+}
+
+const OPAQUE_WHITESPACE_PROPS = new Set(['UID', 'CLIENTPIDMAP', 'GEO', 'PHOTO', 'LOGO', 'SOUND', 'KEY', 'XML']);
+const TEXT_WHITESPACE_PARAMS = new Set(['LABEL', 'X-CN', 'CN', 'SORT-AS']);
+
+function normalizedPropertyValue(p) {
+  if (p.binary || OPAQUE_WHITESPACE_PROPS.has(p.name)) return p.value;
+  const formats = (p.params.FMTTYPE || []).concat(p.params.MEDIATYPE || []);
+  if (formats.some(v => !/^text\/plain(?:\s*;|$)/i.test(v.trim())) ||
+      (p.params.ENCODING || []).some(v => !/^(?:7BIT|8BIT)$/i.test(v))) return p.value;
+  if (p.name === 'EMAIL') return normalizedEmailSpaces(p.value);
+  // A URI or another explicitly typed opaque value can contain meaningful
+  // internal spaces. Only ignore surrounding padding on URI references.
+  if ((p.params.VALUE || []).some(v => /^uri$/i.test(v)) ||
+      ['URL','SOURCE','IMPP','FBURL','CALURI','CALADRURI','ORG-DIRECTORY'].includes(p.name) ||
+      /^(?:[a-z][a-z0-9+.-]*:\/\/|urn:|data:|mailto:)/i.test(p.value.trim())) return p.value.trim();
+  if (STRUCTURED_PROPS.includes(p.name)) {
+    return splitUnescaped(p.value, ';').map(part =>
+      (p.name === 'ORG' ? [part] : splitUnescaped(part, ','))
+        .map(item => escapeText(normalizeSpaces(unescapeText(item)))).join(',')).join(';');
+  }
+  return normalizeSpaces(p.value);
+}
+
+function comparisonParams(p) {
+  const params = transportNormalizedParams(p);
+  for (const key of Object.keys(params)) {
+    if (TEXT_WHITESPACE_PARAMS.has(key)) params[key] = params[key].map(normalizeSpaces);
+  }
+  return params;
+}
+
+// Choose an existing shorter spelling only when the two strings have the
+// same normalized key. Preserve parameter variants and property groups.
+function shortenMatchingTextParams(target, candidate) {
+  for (const key of TEXT_WHITESPACE_PARAMS) {
+    const current = target.params[key], next = candidate.params[key];
+    if (!current || !next || current.length !== next.length) continue;
+    if (current.every((value, i) => normalizeSpaces(value) === normalizeSpaces(next[i]))) {
+      target.params[key] = current.map((value, i) => next[i].length < value.length ? next[i] : value);
+    }
+  }
+}
+
+function shorterEquivalentValue(target, candidate) {
+  return candidate.value.length < target.value.length &&
+    normalizedPropertyValue(target) === normalizedPropertyValue(candidate);
+}
+
 function unescapeText(v) {
   return v.replace(/\\(.)/g, (m, ch) => (ch === 'n' || ch === 'N') ? '\n' : ch);
 }
@@ -850,7 +910,7 @@ function contactName(c) {
   return '';
 }
 
-function contactEmails(c) { return getValues(c, 'EMAIL').map(e => e.toLowerCase().trim()).filter(Boolean); }
+function contactEmails(c) { return getValues(c, 'EMAIL').map(normEmail).filter(Boolean); }
 function contactPhones(c) { return getValues(c, 'TEL').map(t => t.trim()).filter(Boolean); }
 function contactOrg(c) {
   const p = getProps(c, 'ORG').find(hasPropertyValue);
@@ -861,7 +921,7 @@ function contactVersion(c) { return getValues(c, 'VERSION').find(v => v.trim()) 
 
 function stripDiacritics(s) { return (s || '').normalize('NFD').replace(/[̀-ͯ]/g, ''); }
 function normName(s) { return stripDiacritics(s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); }
-function normEmail(s) { return (s || '').toLowerCase().trim(); }
+function normEmail(s) { return normalizedEmailSpaces(s || '').toLowerCase(); }
 function normPhone(s) {
   let d = (s || '').replace(/[^\d+]/g, '');
   if (d.indexOf('+') === 0) d = d.slice(1);
@@ -903,7 +963,7 @@ function phoneSeparators(value) {
 function parsedPhone(value) {
   const input = value.trim();
   const uri = input.match(/^tel:([^;]+)(?:;ext=(\d+))?$/i);
-  const number = phoneSeparators(uri ? uri[1] : input);
+  const number = normalizeSpaces(phoneSeparators(uri ? uri[1] : input));
   if (!/^(?:\+|00)?[0-9 ().-]+$/.test(number) || !/\d/.test(number)) return null;
   let compact = number.replace(/[ ().-]/g, '');
   if (number.startsWith('00')) compact = '+' + compact.slice(2);
@@ -1153,10 +1213,11 @@ function reviewParams(p) {
 }
 
 // Keep unknown properties, group associations and distinct values intact.
-function exactPropSig(p) {
+function exactPropSig(p, valueKey) {
   if (p.name === 'PHOTO') p = photoForExport(p);
-  const params = transportNormalizedParams(p);
-  return JSON.stringify([p.group, p.name, Object.keys(params).sort().map(k => [k, params[k]]), p.value, p.binary]);
+  const params = comparisonParams(p);
+  return JSON.stringify([p.group, p.name, Object.keys(params).sort().map(k => [k, params[k]]),
+    valueKey === undefined ? normalizedPropertyValue(p) : valueKey, p.binary]);
 }
 
 // A property group is local to its original card. Compare its contents,
@@ -1166,7 +1227,7 @@ function comparisonLocalSig(p, context) {
   if (isLabeledProp(p)) {
     if (copy.params.TYPE) setTypes(copy, Array.from(new Set(copy.params.TYPE.map(v => v.toUpperCase()))).sort());
     if (!p.binary && hasPropertyValue(p) && ['TEL', 'EMAIL'].includes(p.name)) {
-      copy.value = JSON.stringify(labeledValueKey(p, context));
+      return exactPropSig(copy, JSON.stringify(labeledValueKey(p, context)));
     }
   }
   return exactPropSig(copy);
@@ -1243,7 +1304,7 @@ function linkSortString(card, prop) {
   if (prop.binary || !hasPropertyValue(prop)) return;
   const names = card.props.filter(p => p.name === 'FN' && sortNameValue(p));
   const candidates = names.length ? names : card.props.filter(p => p.name === 'N' && sortNameValue(p));
-  const matching = candidates.find(p => sortNameValue(p) === prop.value);
+  const matching = candidates.find(p => normalizeSpaces(sortNameValue(p)) === normalizeSpaces(prop.value));
   if (matching) prop.sortNameIndex = card.props.indexOf(matching);
 }
 
@@ -1264,16 +1325,18 @@ function syncSortStrings(draft) {
       const n = card.props.find(p => p.name === 'N' && sortNameValue(p));
       const effective = linked.name === 'FN' && sortNameValue(linked) ? linked :
         fn || (sortNameValue(linked) ? linked : n);
-      prop.value = sortNameValue(effective);
+      const next = sortNameValue(effective);
+      if (normalizeSpaces(prop.value) !== normalizeSpaces(next) || next.length < prop.value.length) prop.value = next;
     }
     if (hasPropertyContent(prop, card.props)) candidates.push({ card, prop });
   }));
   const custom = e => e.prop.sortNameIndex === undefined;
-  const mirror = e => !custom(e) && !!name && e.prop.value === name;
+  const sameName = value => !!name && normalizeSpaces(value) === normalizeSpaces(name);
+  const mirror = e => !custom(e) && sameName(e.prop.value);
   const sameSourceName = e => {
     const fn = e.card.props.filter(p => p.name === 'FN' && sortNameValue(p));
     const names = fn.length ? fn : e.card.props.filter(p => p.name === 'N');
-    return !!name && names.some(p => sortNameValue(p) === name);
+    return names.some(p => sameName(sortNameValue(p)));
   };
   // Prefer an independent key from the chosen name's source (or another
   // source with the same name). Otherwise keep a matching mirror or a
@@ -1286,7 +1349,7 @@ function syncSortStrings(draft) {
   const key = chosen && selectionKey(chosen.card, chosen.prop, context);
   draft.forEach(card => card.props.forEach(p => {
     if (p.name === 'SORT-STRING') p.included = !!key && selectionKey(card, p, context) === key &&
-      (p.sortNameIndex === undefined || p.value === name);
+      (p.sortNameIndex === undefined || sameName(p.value));
   }));
 }
 
@@ -1368,7 +1431,7 @@ function mergeRowCompanions(card, p) {
 function mergeRowValueKey(card, p, context) {
   return isLabeledProp(p) ? JSON.stringify(hasPropertyValue(p) ? labeledValueKey(p, context) :
     ['metadata-only', metadataSignature(p, mergeRowCompanions(card, p).map(prop => ({ prop })))]) :
-    p.name === 'PHOTO' ? exactPropSig(Object.assign({}, p, { group: null })) : JSON.stringify([p.value, p.binary]);
+    p.name === 'PHOTO' ? exactPropSig(Object.assign({}, p, { group: null })) : JSON.stringify([normalizedPropertyValue(p), p.binary]);
 }
 
 // Do not repeat a warning on an unchanged associated label merely because
@@ -1624,15 +1687,15 @@ function addCustomLabel(card, propIndex) {
 function labeledValueKey(p, context) {
   if (p.name === 'TEL') {
     const parsed = parsedPhone(p.value);
-    return parsed ? ['phone', matchedPhone(parsed, context), parsed.extension] : ['raw', p.value];
+    return parsed ? ['phone', matchedPhone(parsed, context), parsed.extension] : ['raw', normalizedPropertyValue(p)];
   }
-  if (p.name === 'EMAIL') return ['email', p.value.trim().toLowerCase()];
+  if (p.name === 'EMAIL') return ['email', normEmail(p.value)];
   // Keep a comma-separated address list distinct from a literal escaped comma.
-  return ['address', splitUnescaped(p.value, ';').map(part => splitUnescaped(part, ',').map(unescapeText))];
+  return ['address', splitUnescaped(normalizedPropertyValue(p), ';').map(part => splitUnescaped(part, ',').map(unescapeText))];
 }
 
 function nonTypeParams(p) {
-  const params = transportNormalizedParams(p);
+  const params = comparisonParams(p);
   return Object.keys(params).filter(k => k !== 'TYPE').sort().map(k => [k, params[k]]);
 }
 
@@ -1668,20 +1731,31 @@ function sourcePropertyRef(e) {
   return { cardIndex: e.cardIndex, propIndex: e.propIndex };
 }
 
+function shortestWhitespaceSpellings(owner, bucket) {
+  const spellings = new Map();
+  for (const prop of [owner, ...bucket.map(c => c.entry.prop)]) {
+    const key = normalizedPropertyValue(prop);
+    const previous = spellings.get(key);
+    if (!previous || prop.value.length < previous.value.length) spellings.set(key, prop);
+  }
+  return Array.from(spellings.values());
+}
+
 function preferredEmailSpelling(owner, bucket) {
   // Select an existing spelling, rather than forcing the local part to
   // lowercase. Equal scores keep the chosen metadata owner's spelling.
   const uppercase = value => (value.match(/\p{Lu}/gu) || []).length;
-  return bucket.reduce((best, c) => {
-    const value = c.entry.prop.value.trim();
+  const spellings = shortestWhitespaceSpellings(owner, bucket);
+  return spellings.reduce((best, p) => {
+    const value = p.value.trim();
     return uppercase(value) < uppercase(best) ? value : best;
-  }, owner.value.trim());
+  }, spellings[0].value.trim());
 }
 
 function phoneSpellingRank(value) {
   const parsed = parsedPhone(value);
   if (!parsed) return [-1, -1, -1];
-  const spelling = phoneSeparators(value.trim().replace(/^tel:/i, '').split(';')[0]);
+  const spelling = normalizeSpaces(phoneSeparators(value.trim().replace(/^tel:/i, '').split(';')[0]));
   // Country-agnostic preference for existing, reasonably grouped spellings.
   // Do not guess group boundaries or reward spaces between individual digits.
   const spaced = /^\+?\d+(?: \d{2,})+$/.test(spelling);
@@ -1690,10 +1764,11 @@ function phoneSpellingRank(value) {
 }
 
 function preferredPhoneSpelling(owner, bucket) {
-  if (!parsedPhone(owner.value)) return owner.value;
-  let value = owner.value.trim(), rank = phoneSpellingRank(value);
-  for (const c of bucket) {
-    const candidate = c.entry.prop.value.trim();
+  const spellings = shortestWhitespaceSpellings(owner, bucket);
+  if (!parsedPhone(owner.value)) return spellings[0].value;
+  let value = spellings[0].value.trim(), rank = phoneSpellingRank(value);
+  for (const p of spellings) {
+    const candidate = p.value.trim();
     const next = phoneSpellingRank(candidate);
     const firstDifference = next.findIndex((n, i) => n !== rank[i]);
     if (firstDifference !== -1 && next[firstDifference] > rank[firstDifference]) {
@@ -1760,6 +1835,18 @@ function consolidateLabeledEntries(entries, statuses, omittedTypes, preferredVar
     if (bucket.length > 1 && hasPropertyValue(prop) && !prop.binary) {
       if (prop.name === 'TEL') prop.value = preferredPhoneSpelling(prop, bucket);
       if (prop.name === 'EMAIL') prop.value = preferredEmailSpelling(prop, bucket);
+      if (prop.name === 'ADR') prop.value = shortestWhitespaceSpellings(prop, bucket)[0].value;
+    }
+    for (const member of chosen.members) {
+      shortenMatchingTextParams(prop, member.entry.prop);
+      for (const label of owner.companions) {
+        const signature = exactPropSig(Object.assign({}, label.prop, { group: null }));
+        for (const other of member.companions) {
+          if (signature !== exactPropSig(Object.assign({}, other.prop, { group: null }))) continue;
+          if (shorterEquivalentValue(label.prop, other.prop)) label.prop.value = other.prop.value;
+          shortenMatchingTextParams(label.prop, other.prop);
+        }
+      }
     }
     const result = Object.assign({}, owner.entry, {
       prop, contributors: bucket.map(c => sourcePropertyRef(c.entry)),
@@ -1961,7 +2048,7 @@ function preferPhoto(entries, key) {
 function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferredVariants) {
   const statuses = draft.map(c => c.props.map(p => !p.included && isEmptyHTMLNote(p) ? 'merge_empty_html' : 'merge_excluded'));
   let entries = [];
-  const seen = new Set();
+  const seen = new Map();
   const singletons = new Map();
   const comparisonContext = draftPhoneContext(draft);
   const nameTemplates = new Map();
@@ -1970,6 +2057,21 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
   const claimedGroups = new Set();
   const reservedGroups = new Set(draft.flatMap(c => c.props.map(p => p.group).filter(Boolean)));
   let groupSeq = 0;
+  function retainShortest(entry, candidate, cardIndex, propIndex) {
+    statuses[cardIndex][propIndex] = 'merge_duplicate';
+    if (shorterEquivalentValue(entry.prop, candidate)) {
+      entry.prop.value = candidate.value;
+      // Preserve the selected association for grouped properties. For an
+      // ungrouped value the kept indicator can follow the shortest source.
+      if (!entry.prop.group && !candidate.group) {
+        statuses[entry.cardIndex][entry.propIndex] = 'merge_duplicate';
+        entry.cardIndex = cardIndex;
+        entry.propIndex = propIndex;
+        statuses[cardIndex][propIndex] = 'merge_kept';
+      }
+    }
+    shortenMatchingTextParams(entry.prop, candidate);
+  }
   draft.forEach((card, cardIndex) => {
     // vCard group identifiers are local to a card. Preserve the association
     // between e.g. item1.TEL and item1.X-ABLabel, but avoid collisions.
@@ -2013,19 +2115,21 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
           return;
         }
         if (singletons.has(p.name)) {
-          statuses[cardIndex][propIndex] = singletons.get(p.name) === selectionKey(card, p, comparisonContext)
-            ? 'merge_duplicate' : 'merge_other_singleton';
+          const previous = singletons.get(p.name);
+          if (previous.key === selectionKey(card, p, comparisonContext)) retainShortest(previous.entry, prop, cardIndex, propIndex);
+          else statuses[cardIndex][propIndex] = 'merge_other_singleton';
           return;
         }
-        singletons.set(p.name, selectionKey(card, p, comparisonContext));
       }
       const key = exactPropSig(prop);
       if (!isLabeledProp(prop) && seen.has(key)) {
-        statuses[cardIndex][propIndex] = 'merge_duplicate';
+        retainShortest(seen.get(key), prop, cardIndex, propIndex);
         return;
       }
-      seen.add(key);
-      entries.push({ prop, cardIndex, propIndex });
+      const entry = { prop, cardIndex, propIndex };
+      if (!isLabeledProp(prop)) seen.set(key, entry);
+      if (isSingletonMergeProp(p)) singletons.set(p.name, { key: selectionKey(card, p, comparisonContext), entry });
+      entries.push(entry);
       statuses[cardIndex][propIndex] = 'merge_kept';
     });
   });
@@ -2191,7 +2295,7 @@ function serializeCSV(contacts) {
 // Name conflicts are the one meaningful field-selection risk that remains in
 // unattended merges. Do not flag UID/REV/PRODID or mere name capitalization.
 function hasNameConflict(list) {
-  const clean = value => value.trim().replace(/\s+/g, ' ').toLowerCase();
+  const clean = value => normalizeSpaces(value).toLowerCase();
   const formatted = new Set();
   const structured = new Set();
   list.forEach(c => {
@@ -2273,7 +2377,7 @@ const api = {
   contactName, contactEmails, contactPhones, contactOrg, contactNote, contactVersion,
   normPhone, phoneKey, buildPhoneMatchContext, normName, normEmail, stripDiacritics, unescapeText, escapeText,
   getValues, getProps, pairScore, contactKey, t, I18N,
-  structuredComponentItems, structuredComponentCount, structuredComponentLabel, setStructuredComponent, reviewParams,
+  structuredComponentItems, structuredComponentCount, structuredComponentLabel, setStructuredComponent, reviewParams, normalizeSpaces,
   setLang: function (l) { LANG = (l === 'en' || l === 'sv') ? l : 'sv'; },
   getLang: function () { return LANG; }
 };
@@ -2577,7 +2681,8 @@ function refreshDraftRows(statuses, entries = []) {
     const sources = e.contributors.map(c => Object.assign({}, c, {
       value: state.mergeDraft[c.cardIndex].props[c.propIndex].value
     }));
-    if (new Set(sources.map(c => c.value)).size < 2) continue;
+    if (new Set(sources.map(c => normalizedPropertyValue(
+      state.mergeDraft[c.cardIndex].props[c.propIndex]))).size < 2) continue;
     const owner = sources.find(c => c.cardIndex === e.cardIndex && c.propIndex === e.propIndex);
     const match = owner && owner.value === e.prop.value ? owner : sources.find(c => c.value === e.prop.value);
     const source = match || owner || sources[0];
@@ -2667,7 +2772,7 @@ function refreshDraftRows(statuses, entries = []) {
         const values = new Set(indices.flatMap((j, i) => {
           const card = state.mergeDraft[i], prop = j === null ? null : card.props[j];
           return prop && !prop.binary && hasPropertyContent(prop, card.props)
-            ? [JSON.stringify(structuredComponentItems(prop, index))] : [];
+            ? [JSON.stringify(structuredComponentItems(Object.assign({}, prop, {value: normalizedPropertyValue(prop)}), index))] : [];
         }));
         return values.size > 1;
       }));

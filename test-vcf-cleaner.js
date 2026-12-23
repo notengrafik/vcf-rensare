@@ -926,6 +926,104 @@ const multiUID = V.createMergeDraft([labeledCard(['UID:first','UID:second']),lab
 eq('multiple UID properties in one source also use exclusive selection',
   multiUID.flatMap(c => c.props.filter(p => p.name === 'UID').map(p => p.included)), [true,false,false]);
 
+console.log('== Whitespace-only equivalence and shortest existing spelling ==');
+const whitespaceLong = compareCard([
+  'FN:  Paul   Max Maier  ',
+  'N: Maier  ; Paul  ; Max ; ; ',
+  'ORG: Maier   GmbH ;  Sales ',
+  'TITLE: Senior   Manager ',
+  'NOTE:  Same   note  ',
+  'X-TEXT:  Same   custom value  ',
+  'TEL;TYPE=HOME: +49  123 45678 ',
+  'EMAIL;TYPE=WORK;X-CN=Main  Office: paul@example.org  ',
+  'ADR;TYPE=HOME: ; ; Main   Street ; Dresden ; ; 01067 ; DE ',
+  'SORT-STRING:Paul   Max Maier',
+  'item1.EMAIL: office@example.org ',
+  'item1.X-ABLABEL:  Front   Desk  ',
+  'ADR;LABEL="Office   address":;;;;;;',
+  'URL: https://example.org/path '
+]);
+const whitespaceShort = compareCard([
+  'FN:Paul Max Maier',
+  'N:Maier;Paul;Max;;',
+  'ORG:Maier GmbH;Sales',
+  'TITLE:Senior Manager',
+  'NOTE:Same note',
+  'X-TEXT:Same custom value',
+  'TEL;TYPE=HOME:+49 123 45678',
+  'EMAIL;TYPE=WORK;X-CN=Main Office:paul@example.org',
+  'ADR;TYPE=HOME:;;Main Street;Dresden;;01067;DE',
+  'SORT-STRING:Paul Max Maier',
+  'item7.EMAIL:office@example.org',
+  'item7.X-ABLABEL:Front Desk',
+  'ADR;LABEL="Office address":;;;;;;',
+  'URL:https://example.org/path'
+]);
+const whitespaceCards = [whitespaceLong, whitespaceShort];
+const whitespaceOriginals = JSON.stringify(whitespaceCards);
+const whitespaceDraft = V.createMergeDraft(whitespaceCards);
+const whitespaceRows = V.buildMergeRows(whitespaceDraft);
+const wsResolved = () => V.resolveInteractiveMerge(whitespaceDraft);
+for (const name of ['FN','N','ORG','TITLE','NOTE','X-TEXT','TEL','SORT-STRING','X-ABLABEL','URL']) {
+  const row = whitespaceRows.find(r => r.name === name);
+  eq(name + ': whitespace-only variations have no disagreement', row.agreement, 'same');
+  ok(name + ': both whitespace-equivalent sources checked', row.indices.every((j,i)=>j !== null && whitespaceDraft[i].props[j].included));
+  eq(name + ': shortest existing spelling survives interactive merge', V.getValues(wsResolved().contact,name), V.getValues(whitespaceShort,name));
+  eq(name + ': shortest existing spelling survives quick merge', V.getValues(V.mergeContacts(whitespaceCards),name), V.getValues(whitespaceShort,name));
+}
+eq('whitespace-only names do not prevent automatic merging', V.hasNameConflict(whitespaceCards), false);
+eq('all equivalent address and email values consolidate', V.getValues(wsResolved().contact,'ADR'), V.getValues(whitespaceShort,'ADR'));
+eq('email values and grouped label consolidate to shorter variants', V.getValues(wsResolved().contact,'EMAIL'), V.getValues(whitespaceShort,'EMAIL'));
+eq('same normalized text parameters produce one metadata variant',
+  wsResolved().entries.find(e=>e.prop.name==='EMAIL' && !e.prop.group).metadataVariants.length, 1);
+eq('shorter human-readable metadata retained', V.getProps(wsResolved().contact,'EMAIL').find(p=>!p.group).params['X-CN'], ['Main Office']);
+eq('shorter formatted address parameter retained without losing address',
+  V.getProps(wsResolved().contact,'ADR').find(p=>p.params.LABEL).params.LABEL, ['Office address']);
+eq('all equivalent grouped label data retained', V.getValues(wsResolved().contact,'X-ABLABEL'), ['Front Desk']);
+const wsNoteRow = whitespaceRows.find(r=>r.name==='NOTE');
+V.setMergeFieldIncluded(whitespaceDraft,1,wsNoteRow.indices[1],false);
+eq('whitespace-equivalent copies toggle off together', wsNoteRow.indices.map((j,i)=>whitespaceDraft[i].props[j].included), [false,false]);
+eq('omitted copies supply no data', V.getValues(wsResolved().contact,'NOTE'), []);
+V.setMergeFieldIncluded(whitespaceDraft,0,wsNoteRow.indices[0],true);
+eq('whitespace-equivalent copies toggle on together', wsNoteRow.indices.map((j,i)=>whitespaceDraft[i].props[j].included), [true,true]);
+eq('shortest note source is marked as kept', wsResolved().statuses.map((r,i)=>r[wsNoteRow.indices[i]]), ['merge_duplicate','merge_kept']);
+eq('whitespace normalization never mutates imported source cards', JSON.stringify(whitespaceCards), whitespaceOriginals);
+
+const shortButNotCanonical = V.mergeContacts([
+  compareCard(['FN:Same','NOTE:one    two','ORG:  One   Co  ']),
+  compareCard(['FN:Same','NOTE:one  two'])
+]);
+eq('uses a shorter existing spelling instead of inventing a normalized value', V.getValues(shortButNotCanonical,'NOTE'), ['one  two']);
+eq('a unique value is not rewritten', V.getValues(shortButNotCanonical,'ORG'), ['  One   Co  ']);
+eq('phone format preferences still favor reasonable spacing rather than compact digits',
+  bestPhones(['+49  123 45678','+49 123 45678','+4912345678']), ['+49 123 45678']);
+eq('extra spaces in otherwise identical national phone formatting retain shortest existing spelling',
+  bestPhones(['0123    45678','0123  45678']), ['0123  45678']);
+eq('uninterpreted phone values differ only by whitespace retain shorter existing text',
+  bestPhones(['Call   reception','Call reception']), ['Call reception']);
+eq('email case preference survives whitespace comparison', bestMail([' USER@example.com  ','user@example.com']), ['user@example.com']);
+eq('quoted local parts with different internal spaces stay distinct',
+  bestMail(['"a  b"@example.com','"a b"@example.com']), ['"a  b"@example.com','"a b"@example.com']);
+
+const noFlatten = V.mergeContacts([
+  compareCard(['FN:Same',String.raw`NOTE:Line one\nLine two`,
+    'URL:https://example.org/a  b','X-ALT-NOTE;FMTTYPE=text/html:<pre>a  b</pre>',
+    String.raw`ADR:;;Street A\,Street B;City;;;DE`,String.raw`ORG:Company\; Unit`]),
+  compareCard(['FN:Same','NOTE:Line one Line two',
+    'URL:https://example.org/a b','X-ALT-NOTE;FMTTYPE=text/html:<pre>a b</pre>',
+    'ADR:;;Street A,Street B;City;;;DE','ORG:Company;Unit'])
+]);
+for (const name of ['NOTE','URL','X-ALT-NOTE','ADR','ORG']) {
+  eq(name + ': structural, URI and markup differences are not collapsed', V.getProps(noFlatten,name).length, 2);
+}
+eq('line breaks remain in normalized text', V.normalizeSpaces('  First   line\nSecond  line  '), 'First line\nSecond line');
+const whitespaceMirror = V.createMergeDraft([
+  compareCard(['FN: Paul   Maier ','SORT-STRING:Paul Maier']),
+  compareCard(['FN:Paul Maier','SORT-STRING:Paul  Maier'])
+]);
+eq('sort mirrors are recognized despite whitespace variations', V.getValues(V.resolveInteractiveMerge(whitespaceMirror).contact,'SORT-STRING'), ['Paul Maier']);
+eq('all whitespace-normalized sort mirrors stay neutral', V.buildMergeRows(whitespaceMirror).find(r=>r.name==='SORT-STRING').agreement,'same');
+
 console.log('== Technical transport parameters ==');
 const transportCards = [
   compareCard(['FN;CHARSET=UTF-8;ENCODING=8BIT:Same Name',

@@ -992,7 +992,10 @@ function createMergeDraft(list, interactive = true) {
     }
     return { id: c.id, originalName: contactName(c), sourceFiles: (c.sourceFiles || []).slice(), props: orderProps(props) };
   });
-  if (interactive) for (const name of ['FN', 'N']) selectPreferredName(draft, name);
+  if (interactive) {
+    for (const name of ['FN', 'N']) selectPreferredName(draft, name);
+    selectPreferredUID(draft);
+  }
   return draft;
 }
 
@@ -1033,6 +1036,10 @@ function isNameProp(p) {
   return p.name === 'FN' || p.name === 'N';
 }
 
+function isSingletonMergeProp(p) {
+  return isNameProp(p) || p.name === 'UID';
+}
+
 function nameCandidates(draft, name, omittedKey, metadataOnly = false, context) {
   const candidates = new Map();
   draft.forEach((card, i) => card.props.forEach(p => {
@@ -1055,6 +1062,20 @@ function selectPreferredName(draft, name, omittedKey) {
   }));
 }
 
+// UID identifies a contact, rather than describing it. Keep the existing
+// primary-first policy, preferring a usable value over a parameter-only UID.
+// Identical copies share one choice; a distinct UID must be chosen explicitly.
+function selectPreferredUID(draft, available = () => true, context = draftPhoneContext(draft)) {
+  const candidates = draft.flatMap(card => card.props
+    .filter(p => p.name === 'UID' && available(p) && hasPropertyContent(p, card.props))
+    .map(prop => ({ card, prop })));
+  const chosen = candidates.find(c => hasPropertyValue(c.prop)) || candidates[0];
+  const key = chosen && selectionKey(chosen.card, chosen.prop, context);
+  draft.forEach(card => card.props.forEach(p => {
+    if (p.name === 'UID') p.included = !!key && selectionKey(card, p, context) === key;
+  }));
+}
+
 function setMergeFieldIncluded(draft, cardIndex, propIndex, included) {
   const card = draft[cardIndex];
   const prop = card.props[propIndex];
@@ -1064,7 +1085,7 @@ function setMergeFieldIncluded(draft, cardIndex, propIndex, included) {
   draft.forEach(c => c.props.forEach(p => {
     if (p.name !== prop.name) return;
     if (selectionKey(c, p, context) === key) p.included = included;
-    else if (included && isNameProp(prop)) p.included = false;
+    else if (included && isSingletonMergeProp(prop)) p.included = false;
   }));
   // Removing the selected name chooses the next candidate, just as removing
   // a primary name used to do. All copies of the rejected name stay unchecked.
@@ -1073,8 +1094,8 @@ function setMergeFieldIncluded(draft, cardIndex, propIndex, included) {
 
 function synchronizeMergeSelection(draft, cardIndex, propIndex) {
   const prop = draft[cardIndex].props[propIndex];
-  if (isNameProp(prop)) {
-    // Editing a name is an explicit choice of that value.
+  if (isSingletonMergeProp(prop)) {
+    // Editing a singleton is an explicit choice of that value.
     if (hasPropertyContent(prop, draft[cardIndex].props)) setMergeFieldIncluded(draft, cardIndex, propIndex, true);
     else if (prop.included) setMergeFieldIncluded(draft, cardIndex, propIndex, false);
     return;
@@ -1082,11 +1103,15 @@ function synchronizeMergeSelection(draft, cardIndex, propIndex) {
   // An edit can make two previously distinct fields (or groups) identical.
   // Keep the information if either matching copy was selected.
   const context = draftPhoneContext(draft);
+  const independent = p => !isSingletonMergeProp(p);
   const selected = new Set(draft.flatMap(card =>
-    card.props.filter(p => p.included && !isNameProp(p)).map(p => selectionKey(card, p, context))));
+    card.props.filter(p => p.included && independent(p)).map(p => selectionKey(card, p, context))));
   draft.forEach(card => card.props.forEach(p => {
-    if (!isNameProp(p)) p.included = selected.has(selectionKey(card, p, context));
+    if (independent(p)) p.included = selected.has(selectionKey(card, p, context));
   }));
+  // Editing group companions can change the UID selection key. Preserve
+  // one currently selected choice, including the intentional no-UID state.
+  selectPreferredUID(draft, p => p.included, context);
 }
 
 // Display sources consistently without changing the primary-first draft order
@@ -1670,7 +1695,7 @@ function resolveInteractiveMerge(draft, omittedTypes, preferredPhotoKey, preferr
         }
         prop.group = groups.get(prop.group);
       }
-      if (['FN', 'N', 'UID'].includes(p.name)) {
+      if (isSingletonMergeProp(p)) {
         if (!hasPropertyValue(p) && isNameProp(p)) {
           if (!nameTemplates.has(p.name)) nameTemplates.set(p.name, { prop, cardIndex, propIndex });
           statuses[cardIndex][propIndex] = 'merge_empty';
@@ -2223,8 +2248,11 @@ function refreshDraftRows(statuses, entries = []) {
     const value = row.querySelector('.merge-value');
     if (keep) {
       const content = hasPropertyContent(p, card.props, other => other.included);
-      keep.disabled = !content;
-      keep.checked = content && p.included;
+      // These labels are conditional on an associated value or its chosen
+      // metadata variant. Show the effective output, while preserving the
+      // underlying choice so reselecting the owner restores its labels.
+      keep.disabled = !content || isOrphanedLabel(card, p) || status === 'merge_metadata_omitted';
+      keep.checked = content && p.included && !omitted;
       keep.setAttribute('aria-label', t('merge_keep', label));
     }
     if (value) value.setAttribute('aria-label', label);

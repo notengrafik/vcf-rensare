@@ -196,10 +196,12 @@ eq('exact duplicate custom field deduplicated', V.getValues(preview.contact, 'X-
 eq('distinct binary values kept', V.getValues(preview.contact, 'PHOTO'), ['YWJj', 'ZGVm']);
 eq('distinct case-sensitive values kept', V.getValues(preview.contact, 'NOTE'), ['Case Matters', 'case matters']);
 eq('primary UID selected', V.getValues(preview.contact, 'UID'), ['old-id']);
+ok('alternate UID is unchecked from the outset', !field(1, 'UID').included);
+eq('alternate UID is explicitly omitted', preview.statuses[1][draft[1].props.indexOf(field(1, 'UID'))], 'merge_excluded');
 eq('metadata omission visible', preview.statuses[0][draft[0].props.indexOf(field(0, 'REV'))], 'merge_export_skip');
 V.setMergeFieldIncluded(draft, 0, draft[0].props.indexOf(field(0, 'FN')), false);
 V.setMergeFieldIncluded(draft, 0, draft[0].props.indexOf(field(0, 'N')), false);
-field(0, 'UID').included = false;
+V.setMergeFieldIncluded(draft, 1, draft[1].props.indexOf(field(1, 'UID')), true);
 field(0, 'TEL', '111111111').included = false;
 field(0, 'EMAIL').included = false;
 field(1, 'ADR').value = ';;Corrected Street;City;;12345;Country';
@@ -208,7 +210,8 @@ field(1, 'N').value = 'Name;Corrected;;;';
 preview = V.resolveInteractiveMerge(draft);
 eq('unchecked primary FN falls back to edited secondary', V.getValues(preview.contact, 'FN'), ['Corrected Name']);
 eq('unchecked primary N falls back to edited secondary', V.getValues(preview.contact, 'N'), ['Name;Corrected;;;']);
-eq('unchecked primary UID falls back to next', V.getValues(preview.contact, 'UID'), ['new-id']);
+eq('selecting secondary UID replaces primary', V.getValues(preview.contact, 'UID'), ['new-id']);
+ok('selecting secondary UID unchecks primary', !field(0, 'UID').included);
 eq('outdated phone omitted', V.contactPhones(preview.contact), ['222222222', '333333333', '444444444']);
 eq('outdated email omitted', V.contactEmails(preview.contact), ['new@example.org']);
 eq('corrected ADR preserved', V.getValues(preview.contact, 'ADR'), [';;Corrected Street;City;;12345;Country']);
@@ -799,6 +802,55 @@ eq('metadata-bearing missing name is generated without dropping its data paramet
   V.getProps(filledTemplateMerge.contact,'N').map(p => [p.value,p.params]), [['Contact;Same;;;',{'SORT-AS':['Contact']}]]);
 const realUID = V.mergeContacts([labeledCard(['UID;X-REF=x:']),labeledCard(['UID:real-id'])]);
 eq('empty UID cannot override actual UID', V.getValues(realUID,'UID'), ['real-id']);
+
+console.log('== Exclusive UID selection ==');
+const uidCards = V.parseVCF(['primary-id','alternate-id','alternate-id'].map(uid =>
+  ['BEGIN:VCARD','VERSION:3.0','FN:Same Contact','EMAIL:same@example.org','UID:'+uid,'END:VCARD'].join('\r\n')
+).join('\r\n'), 'same-source.vcf');
+const uidOriginals = JSON.stringify(uidCards);
+const uidDraft = V.createMergeDraft(uidCards);
+const uidIndices = uidDraft.map(c => c.props.findIndex(p => p.name === 'UID'));
+const uidChecks = () => uidIndices.map((j, i) => uidDraft[i].props[j].included);
+const uidResult = () => V.resolveInteractiveMerge(uidDraft);
+eq('primary UID selected even when alternate UID occurs more often in same file', uidChecks(), [true,false,false]);
+eq('only selected UID is exported', V.getValues(uidResult().contact, 'UID'), ['primary-id']);
+eq('UID omission status matches initial selection', uidResult().statuses.map((r,i) => r[uidIndices[i]]),
+  ['merge_kept','merge_excluded','merge_excluded']);
+const uidInitial = V.editorSnapshot(uidDraft, null, null, 'merge');
+V.setMergeFieldIncluded(uidDraft, 2, uidIndices[2], true);
+eq('selecting one alternate UID selects identical copies and deselects primary', uidChecks(), [false,true,true]);
+eq('duplicate UID retained once', V.getValues(uidResult().contact,'UID'), ['alternate-id']);
+eq('duplicate UID correctly marked as retained information', uidResult().statuses.map((r,i) => r[uidIndices[i]]),
+  ['merge_excluded','merge_kept','merge_duplicate']);
+ok('choosing a different UID counts as an unsaved change', V.editorSnapshot(uidDraft,null,null,'merge') !== uidInitial);
+V.setMergeFieldIncluded(uidDraft, 0, uidIndices[0], true);
+eq('reselecting default restores clean snapshot', V.editorSnapshot(uidDraft,null,null,'merge'), uidInitial);
+V.setMergeFieldIncluded(uidDraft, 0, uidIndices[0], false);
+eq('optional UID can be entirely omitted', uidChecks(), [false,false,false]);
+eq('no UID retained or generated', V.getValues(V.parseVCF(V.serializeVCF([uidResult().contact]))[0],'UID'), []);
+const uidEmailIndex = uidDraft[1].props.findIndex(p => p.name === 'EMAIL');
+uidDraft[1].props[uidEmailIndex].value = 'changed@example.org';
+V.synchronizeMergeSelection(uidDraft, 1, uidEmailIndex);
+eq('editing an unrelated field does not restore an omitted UID', uidChecks(), [false,false,false]);
+uidDraft[1].props[uidIndices[1]].value = 'corrected-id';
+V.synchronizeMergeSelection(uidDraft, 1, uidIndices[1]);
+eq('editing an alternate UID explicitly selects it', uidChecks(), [false,true,false]);
+eq('corrected UID retained', V.getValues(uidResult().contact,'UID'), ['corrected-id']);
+uidDraft[1].props[uidIndices[1]].value = '';
+V.synchronizeMergeSelection(uidDraft, 1, uidIndices[1]);
+eq('clearing selected UID omits it without silently selecting another', uidChecks(), [false,false,false]);
+eq('original same-file cards remain unchanged', JSON.stringify(uidCards), uidOriginals);
+eq('quick merge retains primary UID unchanged', V.getValues(V.mergeContacts(uidCards),'UID'), ['primary-id']);
+const uidBlankDraft = V.createMergeDraft([labeledCard(['UID;X-REF=x:']),labeledCard(['UID:real-id'])]);
+eq('interactive default prefers actual UID to blank UID with metadata',
+  uidBlankDraft.map(c => c.props.find(p => p.name === 'UID').included), [false,true]);
+const uidMetadataOnly = V.createMergeDraft([labeledCard(['UID;X-REF=x:']),labeledCard(['UID;X-REF=y:'])]);
+eq('preserve one metadata-bearing UID when no actual UID exists', V.getProps(V.resolveInteractiveMerge(uidMetadataOnly).contact,'UID')
+  .map(p => p.params), [{'X-REF':['x']}]);
+const multiUID = V.createMergeDraft([labeledCard(['UID:first','UID:second']),labeledCard(['UID:third'])]);
+eq('multiple UID properties in one source also use exclusive selection',
+  multiUID.flatMap(c => c.props.filter(p => p.name === 'UID').map(p => p.included)), [true,false,false]);
+
 ok('empty photo alone does not count towards multiple-photo notices', V.multiplePhotoContacts([labeledCard([
   'PHOTO;ENCODING=b;TYPE=PNG:', 'PHOTO;VALUE=URI:https://example.invalid/photo.png'])]) === 0);
 ok('blank fields with just TYPE, formatting or preference params not CSV warnings',

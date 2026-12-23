@@ -13,7 +13,6 @@
   --review-value: #b24133; --review-value-bg: #fff0eb;
   --review-meta: #95620d; --review-meta-bg: #fff6e3;
   --review-label: #466b83; --review-label-bg: #edf5fa;
-  --review-alternative-bg: #f0f2f6;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -24,7 +23,6 @@
     --review-value: #ff9b88; --review-value-bg: #3e2c29;
     --review-meta: #f5c276; --review-meta-bg: #372f21;
     --review-label: #86afc8; --review-label-bg: #253541;
-    --review-alternative-bg: #2b3038;
   }
 }
 * { box-sizing: border-box; }
@@ -128,9 +126,6 @@ td .sub { color: var(--muted); font-size: .8rem; }
   background: var(--review-label-bg);
 }
 .merge-comparison td[data-agreement="labels"] .merge-types { border-color: var(--review-label); }
-.merge-comparison td[data-agreement="alternative"], .merge-comparison tr:hover td[data-agreement="alternative"] {
-  background: var(--review-alternative-bg);
-}
 .merge-comparison thead th { position: sticky; top: 0; z-index: 2; background: var(--group); font-weight: 600; }
 .merge-comparison th:first-child { position: sticky; left: 0; background: var(--bg); z-index: 1; width: 140px; }
 .merge-comparison thead th:first-child { z-index: 3; background: var(--group); }
@@ -2099,7 +2094,7 @@ const state = {
   selected: new Set(),
   mergeDraft: null,
   mergeColumns: [],
-  mergeHideMatching: false,
+  mergeHideMatching: true,
   editorMode: null,
   editorInitial: null,
   omittedTypes: new Map(),

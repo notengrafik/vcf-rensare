@@ -44,6 +44,7 @@ async function run() {
     assert.ok(y > 0, 'Fixture must have a scrollable background');
     await trigger.click();
     await unchanged(y, 'Opening merge preserves the page position');
+    await modal.locator('#merge-toggle-matching').click();
 
     await wheel(3, 3, -1200);
     await unchanged(y, 'Wheel over backdrop at top must not scroll background');

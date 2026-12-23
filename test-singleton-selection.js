@@ -28,6 +28,7 @@ async function run() {
     await page.locator('#tab-dupes').click();
     await page.getByRole('button', { name: 'Merge selected interactively' }).click();
     const modal = page.locator('#modal');
+    await modal.locator('#merge-toggle-matching').click();
     const rows = modal.locator('.merge-comparison tbody tr');
     const row = name => rows.filter({ has: page.getByRole('rowheader', { name, exact: true }) });
     const uid = row('UID');

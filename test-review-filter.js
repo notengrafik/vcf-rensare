@@ -44,6 +44,9 @@ async function run() {
     const toggle = modal.locator('#merge-toggle-matching');
     const bg = cell => cell.evaluate(el => getComputedStyle(el).backgroundColor);
     const border = input => input.evaluate(el => getComputedStyle(el).borderTopColor);
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false', 'Focused view is the default');
+    assert.ok(!await email.isVisible());
+    assert.ok(await n.isVisible());
     assert.equal(await fn.getAttribute('data-agreement'), 'alternative');
     assert.equal(await fn.locator('.merge-include:checked').count(), 2);
     assert.equal(await fn.locator('td.omitted').count(), 1);
@@ -52,6 +55,10 @@ async function run() {
     assert.equal(await org.locator('td[data-agreement="different"]').count(), 2);
     for (const scheme of ['light','dark']) {
       await page.emulateMedia({ colorScheme: scheme });
+      assert.equal(await bg(fn.locator('td:not(.omitted)').first()), await bg(n.locator('td').first()),
+        'Retained alternatives have the ordinary panel background');
+      assert.notEqual(await bg(fn.locator('td.omitted')), await bg(fn.locator('td:not(.omitted)').first()),
+        'Only omitted alternatives have the grey background');
       assert.notEqual(await bg(fn.locator('td').first()), await bg(org.locator('td').first()));
       assert.equal(await border(fn.locator('.merge-value').first()), await border(email.locator('.merge-value').first()),
         'Alternative values have no strong warning outline');
@@ -60,7 +67,6 @@ async function run() {
     await page.emulateMedia({ colorScheme: 'light' });
     const originalNames = await rows.evaluateAll(rr => rr.map(r => r.dataset.mergeName + ':' + r.dataset.mergeIndices));
     const originallyChecked = await modal.locator('.merge-include:checked').count();
-    await toggle.click();
     assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
     async function checkHiddenCount() {
       const count = await modal.locator('.merge-comparison tbody tr[hidden]').count();
